@@ -36,6 +36,8 @@ RUN apt-get update \
       cmake \
       make \
       pkg-config \
+      xz-utils \
+      tar \
       pandoc \
       poppler-utils \
       python3-minimal \
