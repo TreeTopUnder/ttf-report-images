@@ -103,10 +103,10 @@ RUN cat /tmp/ttf-Rprofile.site >> /usr/local/lib/R/etc/Rprofile.site \
 # TinyTeX into /opt/TinyTeX so HTML/PDF rendering works as root in CI.
 RUN Rscript -e "tinytex::install_tinytex(dir = '/opt/TinyTeX', force = TRUE, bundle = 'TinyTeX')" \
  && chmod -R a+rX /opt/TinyTeX \
- && TLMGR="$(find /opt/TinyTeX -name tlmgr -type f | head -n 1)" \
+ && TLMGR="$(find /opt/TinyTeX -name tlmgr -type f -print -quit)" \
  && test -n "${TLMGR}" \
  && ln -sfn "$(dirname "${TLMGR}")" /opt/TinyTeX/bin/current \
- && tlmgr --version \
+ && "${TLMGR}" --version \
  && (quarto check || true)
 
 WORKDIR /opt/ttf
