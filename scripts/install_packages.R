@@ -180,7 +180,9 @@ install_specs <- function(recs, label) {
   names <- vapply(recs, `[[`, character(1), "name")
   message("Installing ", length(specs), " ", label, " package(s): ",
           paste(names, collapse = ", "))
-  pak::pkg_install(specs, ask = FALSE, upgrade = FALSE, dependencies = TRUE)
+  # NA = Depends/Imports/LinkingTo only. TRUE also pulls Suggests and
+  # cannot be solved on R 4.4 (e.g. current CRAN gsl/Deriv need R >= 4.5).
+  pak::pkg_install(specs, ask = FALSE, upgrade = FALSE, dependencies = NA)
   invisible(NULL)
 }
 
@@ -210,7 +212,7 @@ install_optional <- function(recs, report_path) {
     ok <- TRUE
     err <- NULL
     tryCatch(
-      pak::pkg_install(rec$spec, ask = FALSE, upgrade = FALSE, dependencies = TRUE),
+      pak::pkg_install(rec$spec, ask = FALSE, upgrade = FALSE, dependencies = NA),
       error = function(e) {
         ok <<- FALSE
         err <<- conditionMessage(e)
