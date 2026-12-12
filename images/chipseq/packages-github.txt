@@ -1,0 +1,7 @@
+# Optional GitHub add-ons for r-report-chipseq.
+# Installed best-effort; failures do not fail the image build.
+# Default layer is CRAN + Bioconductor 3.20 only; none required.
+#
+# The Bioconductor memes package is installed, but the MEME Suite CLI
+# is NOT bundled. Motif scanning that shells out to MEME/FIMO needs a
+# separate MEME installation at runtime.

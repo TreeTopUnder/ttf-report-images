@@ -1,0 +1,28 @@
+# r-report-gwas — packages not already in r-report-core
+# One package per line. Comments and blank lines are ignored.
+# Format: name | bioc::PkgName | github::owner/repo
+
+# CRAN
+bigsnpr
+bigstatsr
+vcfR
+susieR
+coloc
+MendelianRandomization
+qqman
+CMplot
+locuszoomr
+topr
+
+# Bioconductor
+bioc::GENESIS
+bioc::GWASTools
+bioc::SeqArray
+bioc::SeqVarTools
+bioc::SNPRelate
+bioc::VariantAnnotation
+bioc::MungeSumstats
+bioc::rtracklayer
+bioc::biomaRt
+bioc::AnnotationHub
+bioc::TxDb.Hsapiens.UCSC.hg38.knownGene

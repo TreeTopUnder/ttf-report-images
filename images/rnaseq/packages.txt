@@ -1,0 +1,42 @@
+# r-report-rnaseq — packages not already in r-report-core
+# One package per line. Comments and blank lines are ignored.
+# Format: name | bioc::PkgName | github::owner/repo
+
+# CRAN
+ashr
+msigdbr
+WGCNA
+harmony
+
+# Bioconductor — import, annotation, DA, splicing, enrichment
+bioc::tximport
+bioc::tximeta
+bioc::SummarizedExperiment
+bioc::AnnotationDbi
+bioc::biomaRt
+bioc::AnnotationHub
+bioc::org.Hs.eg.db
+bioc::org.Mm.eg.db
+bioc::EnsDb.Hsapiens.v86
+bioc::DESeq2
+bioc::edgeR
+bioc::limma
+bioc::apeglm
+bioc::IHW
+bioc::variancePartition
+bioc::sva
+bioc::RUVSeq
+bioc::DEXSeq
+bioc::DRIMSeq
+bioc::stageR
+bioc::IsoformSwitchAnalyzeR
+bioc::clusterProfiler
+bioc::fgsea
+bioc::GSVA
+bioc::enrichplot
+bioc::DOSE
+bioc::ReactomePA
+bioc::decoupleR
+bioc::pathview
+bioc::PCAtools
+bioc::EnhancedVolcano

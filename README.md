@@ -2,9 +2,142 @@
 
 Layered R + Quarto container images published to GitHub Container Registry (`ghcr.io/treetopunder/`) for reproducible bioinformatics report rendering in CI.
 
-- `r-report-core`: shared R, Bioconductor, Quarto, PDF/DOCX/HTML rendering, wrangling, stats, and visualization base.
-- `r-report-microbiome`: 16S and shotgun metagenomics downstream analysis (`FROM r-report-core`).
-- `r-report-rnaseq`: bulk RNA-Seq downstream analysis (`FROM r-report-core`).
-- `r-report-chipseq`: ChIP-Seq / chromatin profiling downstream analysis (`FROM r-report-core`).
-- `r-report-gwas`: GWAS and statistical genetics downstream analysis (`FROM r-report-core`).
-- `r-report-ecoevo`: microbial ecology and evolution (`FROM r-report-core`).
+Images are **public**. They contain no secrets, credentials, client data, or internal URIs.
+
+| Image | GHCR | Role |
+| --- | --- | --- |
+| Core | `ghcr.io/treetopunder/r-report-core` | R 4.4.3, Bioconductor 3.20, Quarto 1.6.43, TinyTeX, wrangling / stats / viz |
+| Microbiome | `ghcr.io/treetopunder/r-report-microbiome` | 16S and shotgun metagenomics downstream (`FROM` core) |
+| RNA-Seq | `ghcr.io/treetopunder/r-report-rnaseq` | Bulk RNA-Seq downstream (`FROM` core) |
+| ChIP-Seq | `ghcr.io/treetopunder/r-report-chipseq` | ChIP-Seq / chromatin profiling downstream (`FROM` core) |
+| GWAS | `ghcr.io/treetopunder/r-report-gwas` | GWAS and statistical genetics downstream (`FROM` core) |
+| Eco-evo | `ghcr.io/treetopunder/r-report-ecoevo` | Microbial ecology and evolution (`FROM` core) |
+
+Tags on each package: `sha-<7-char-git-sha>`, `latest` (default branch), and `v*` git tags.
+
+OCI label `org.opencontainers.image.source=https://github.com/TreeTopUnder/ttf-report-images` links GHCR packages back to this repository.
+
+## Pull and render a report in CI
+
+```bash
+docker pull ghcr.io/treetopunder/r-report-core:latest
+
+docker run --rm \
+  -v "$PWD":/work -w /work \
+  ghcr.io/treetopunder/r-report-core:latest \
+  quarto render report.qmd --to html
+
+docker run --rm \
+  -v "$PWD":/work -w /work \
+  ghcr.io/treetopunder/r-report-rnaseq:latest \
+  quarto render report.qmd --to pdf
+```
+
+HTML, PDF (TinyTeX), and DOCX (Pandoc / Quarto) formats are installed in core and inherited by every domain layer. Swap the image name for the domain that holds the packages your report needs.
+
+## Restrict an agent to pinned packages
+
+Each image writes a full installed-package inventory at build time:
+
+- `/opt/ttf/manifest.json` — image name, R version, Bioconductor version, sorted `package → version` map
+- `/opt/ttf/manifest.txt` — the same data as text
+- `/opt/ttf/packages.txt` — the layer’s requested packages (the domain list, not core)
+
+```bash
+docker run --rm ghcr.io/treetopunder/r-report-microbiome:latest \
+  cat /opt/ttf/manifest.json
+```
+
+Downstream agents (for example BSA) should treat `manifest.json` `packages` as the allow-list: only those names/versions were baked into the image.
+
+CI also uploads `manifest-<layer>.json` as a workflow artifact.
+
+## How images are built
+
+```
+rocker/r-ver:4.4.3  (Ubuntu 24.04 noble)
+        │
+        ▼
+images/core          ghcr.io/treetopunder/r-report-core
+        │
+        ├── images/microbiome
+        ├── images/rnaseq
+        ├── images/chipseq
+        ├── images/gwas
+        └── images/ecoevo
+```
+
+- CRAN installs go through [Posit Package Manager](https://packagemanager.posit.co/cran/__linux__/noble/latest) binary packages (`Rprofile.site` + `HTTPUserAgent`).
+- Bioconductor is pinned to **3.20** (the R 4.4 release line) via `BiocManager` + `pak`.
+- Shared installer: `scripts/install_packages.R` (fails if any `packages.txt` entry is missing from `installed.packages()`).
+- Shared smoke test: `scripts/smoke_test.R` (core also renders `scripts/smoke.qmd` to HTML and PDF).
+
+Package lists are comment-friendly, one spec per line:
+
+| Spec | Source |
+| --- | --- |
+| `ggplot2` | CRAN |
+| `bioc::DESeq2` | Bioconductor |
+| `github::owner/repo` | GitHub (optional / explicit) |
+
+Domain `packages.txt` files are non-redundant with core. Optional GitHub add-ons live in `images/<domain>/packages-github.txt` and are installed best-effort (failures are recorded in `/opt/ttf/optional-github.txt` and do not fail the image).
+
+### Packages dropped or moved (CRAN / Bioc 3.20)
+
+Verified against current CRAN and Bioconductor **3.20** (R 4.4.3). These names from the original set are **not** in the default `packages.txt`:
+
+| Package | Layer | Reason | What to use instead |
+| --- | --- | --- | --- |
+| `propr` | microbiome | Archived CRAN (2022-11-10). GitHub `tpq/propr` is GCC-fragile. | Commented in `packages-github.txt`; CoDA via `compositions` / `zCompositions` |
+| `vip` | microbiome | Archived CRAN (2026-07-08) | Optional `github::bgreenwell/vip` |
+| `fastshap` | microbiome | Archived CRAN (2026-05-27) | Optional `github::bgreenwell/fastshap` |
+| `miaTime` | microbiome | Not in Bioc 3.20; added in Bioc 3.22 (needs R ≥ 4.5) | Stay on `mia` / `miaViz`, or move the stack to R 4.5+ later |
+| `MOFA2` | microbiome | Heavy basilisk / Python runtime | Skip (available on Bioc 3.20 if you accept the extra deps) |
+| `PopGenome` | ecoevo | Archived CRAN (2022-11-22) | Omitted; no maintained substitute in this image |
+| `pagoo` | ecoevo | Archived CRAN (2024-05-04) | Optional `github::iferres/pagoo`; pangenome viz via `gggenes` / `genoPlotR` / `micropan` |
+
+Included from GitHub in the **default** microbiome image (no compilation): `github::david-barnett/microViz`.
+
+`tinytex` is added to core so TinyTeX can be installed and managed from R.
+
+The Bioconductor `memes` package is in the ChIP-Seq image; the MEME Suite **CLI** is not bundled.
+
+## Trigger a build
+
+| Event | Core | Domains | Push to GHCR |
+| --- | --- | --- | --- |
+| Push to `main` | yes | yes | yes (`sha-…`, `latest`) |
+| Tag `v*` | yes | yes | yes (`sha-…`, tag name) |
+| Pull request to `main` | yes (no push) | no (unless labelled `build-domains`) | no |
+| `workflow_dispatch` | `build_core` input (default true) | `domains` input (default `all`) | yes |
+
+Actions → **Build images** → **Run workflow**:
+
+- `domains`: `all` or a comma-separated subset (`microbiome,gwas`)
+- `build_core`: uncheck to layer domains on the already-published `r-report-core:latest`
+
+Version a release:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+## Layout
+
+```
+images/core/Dockerfile          # rocker/r-ver:4.4.3 + Quarto + TinyTeX + core pkgs
+images/<domain>/Dockerfile      # FROM ${CORE_IMAGE}
+images/<name>/packages.txt
+scripts/install_packages.R
+scripts/smoke_test.R
+scripts/validate.py             # packages.txt lint, core overlap, secret/URI scan
+.github/workflows/build-images.yml
+```
+
+Local checks (no Docker required for the Python/YAML path):
+
+```bash
+python3 scripts/validate.py
+bash scripts/validate.sh
+```

@@ -1,0 +1,21 @@
+---
+title: "ttf-report-core smoke"
+format:
+  html:
+    embed-resources: true
+  pdf:
+    keep-tex: false
+execute:
+  echo: true
+---
+
+# Smoke
+
+Tiny document used at image build time to prove Quarto, knitr, and TinyTeX work.
+
+$$e^{i\pi} + 1 = 0$$
+
+```{r}
+plot(seq_len(10), seq_len(10), type = "b", main = "smoke plot")
+sessionInfo()
+```

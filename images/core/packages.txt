@@ -1,0 +1,78 @@
+# r-report-core — CRAN unless prefixed with bioc::
+# One package per line. Comments and blank lines are ignored.
+# Format: name | bioc::PkgName | github::owner/repo
+
+# Wrangling & I/O
+tidyverse
+data.table
+janitor
+readxl
+writexl
+openxlsx
+jsonlite
+yaml
+arrow
+here
+fs
+R.utils
+
+# Core stats & models
+lme4
+lmerTest
+nlme
+glmmTMB
+emmeans
+marginaleffects
+broom
+broom.mixed
+rstatix
+coin
+mgcv
+survival
+survminer
+Hmisc
+psych
+cluster
+factoextra
+
+# Core ML
+glmnet
+ranger
+pROC
+PRROC
+
+# Plots & tables
+ggplot2
+patchwork
+cowplot
+ggpubr
+ggrepel
+ggtext
+ggbeeswarm
+ggdist
+ggridges
+ggalluvial
+scales
+viridis
+RColorBrewer
+scico
+paletteer
+pheatmap
+bioc::ComplexHeatmap
+circlize
+gt
+gtsummary
+kableExtra
+flextable
+DT
+ragg
+svglite
+Cairo
+
+# Reproducibility
+renv
+knitr
+rmarkdown
+quarto
+targets
+tinytex

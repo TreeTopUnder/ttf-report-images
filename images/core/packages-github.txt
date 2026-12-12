@@ -1,0 +1,3 @@
+# Optional GitHub add-ons for r-report-core.
+# Installed best-effort; failures do not fail the image build.
+# Default core layer is CRAN + Bioconductor 3.20 only; none required.

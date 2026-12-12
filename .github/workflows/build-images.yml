@@ -1,0 +1,375 @@
+name: Build images
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      domains:
+        description: Comma-separated domains to build (microbiome,rnaseq,chipseq,gwas,ecoevo) or all
+        required: false
+        default: all
+      build_core:
+        description: Build the core image before domain layers
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_OWNER: treetopunder
+  OCI_SOURCE: https://github.com/TreeTopUnder/ttf-report-images
+  QUARTO_VERSION: "1.6.43"
+
+jobs:
+  validate:
+    name: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Parse workflow YAML
+        run: ruby -ryaml -e "YAML.load_file('.github/workflows/build-images.yml')"
+
+      - name: actionlint
+        run: |
+          bash <(curl --proto '=https' --tlsv1.2 -fsSL \
+            https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          ./actionlint -color
+
+      - name: Hadolint
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/hadolint \
+            https://github.com/hadolint/hadolint/releases/download/v2.12.0/hadolint-Linux-x86_64
+          chmod +x /tmp/hadolint
+          /tmp/hadolint --config .hadolint.yaml images/*/Dockerfile
+
+      - name: Validate packages, secrets, and file shape
+        run: python3 scripts/validate.py
+
+      - name: Shell syntax
+        run: bash -n scripts/validate.sh
+
+  prepare:
+    name: prepare
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      push: ${{ steps.meta.outputs.push }}
+      is_latest: ${{ steps.meta.outputs.is_latest }}
+      git_tag: ${{ steps.meta.outputs.git_tag }}
+      build_core: ${{ steps.meta.outputs.build_core }}
+      build_domains: ${{ steps.meta.outputs.build_domains }}
+      domains: ${{ steps.meta.outputs.domains }}
+      core_ref: ${{ steps.meta.outputs.core_ref }}
+    steps:
+      - name: Compute tags and matrix
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          INPUT_DOMAINS: ${{ github.event.inputs.domains }}
+          INPUT_BUILD_CORE: ${{ github.event.inputs.build_core }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${SHA:0:7}"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+          PUSH=false
+          IS_LATEST=false
+          GIT_TAG=""
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            PUSH=true
+          fi
+          if [[ "$REF" == refs/heads/main ]]; then
+            IS_LATEST=true
+          fi
+          if [[ "$REF" == refs/tags/v* ]]; then
+            GIT_TAG="${REF#refs/tags/}"
+          fi
+          echo "push=${PUSH}" >> "$GITHUB_OUTPUT"
+          echo "is_latest=${IS_LATEST}" >> "$GITHUB_OUTPUT"
+          echo "git_tag=${GIT_TAG}" >> "$GITHUB_OUTPUT"
+
+          BUILD_CORE=true
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_BUILD_CORE" == "false" ]]; then
+            BUILD_CORE=false
+          fi
+          echo "build_core=${BUILD_CORE}" >> "$GITHUB_OUTPUT"
+
+          BUILD_DOMAINS=false
+          if [[ "$EVENT_NAME" == "push" || "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            BUILD_DOMAINS=true
+          fi
+          if [[ "$EVENT_NAME" == "pull_request" && ",${PR_LABELS}," == *",build-domains,"* ]]; then
+            BUILD_DOMAINS=true
+          fi
+          echo "build_domains=${BUILD_DOMAINS}" >> "$GITHUB_OUTPUT"
+
+          ALL='["microbiome","rnaseq","chipseq","gwas","ecoevo"]'
+          RAW="${INPUT_DOMAINS:-all}"
+          RAW="${RAW,,}"
+          RAW="${RAW// /}"
+          if [[ -z "$RAW" || "$RAW" == "all" ]]; then
+            echo "domains=${ALL}" >> "$GITHUB_OUTPUT"
+          else
+            JSON="["
+            FIRST=1
+            IFS=',' read -ra PARTS <<< "$RAW"
+            for p in "${PARTS[@]}"; do
+              case "$p" in
+                microbiome|rnaseq|chipseq|gwas|ecoevo) ;;
+                *) echo "unknown domain: $p" >&2; exit 1 ;;
+              esac
+              if [[ "$FIRST" -eq 1 ]]; then
+                JSON+="\"${p}\""
+                FIRST=0
+              else
+                JSON+=",\"${p}\""
+              fi
+            done
+            if [[ "$FIRST" -eq 1 ]]; then
+              echo "no domains selected" >&2
+              exit 1
+            fi
+            JSON+="]"
+            echo "domains=${JSON}" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [[ "$BUILD_CORE" == "true" ]]; then
+            echo "core_ref=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$GIT_TAG" ]]; then
+            echo "core_ref=${GIT_TAG}" >> "$GITHUB_OUTPUT"
+          else
+            echo "core_ref=latest" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-core:
+    name: build-core
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+      ref: ${{ steps.image.outputs.ref }}
+    steps:
+      - name: Checkout
+        if: needs.prepare.outputs.build_core == 'true'
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        if: needs.prepare.outputs.build_core == 'true'
+        run: |
+          set -euo pipefail
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          sudo docker system prune -af
+          df -h
+
+      - name: Set up Docker Buildx
+        if: needs.prepare.outputs.build_core == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: needs.prepare.outputs.build_core == 'true' && needs.prepare.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        if: needs.prepare.outputs.build_core == 'true'
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/r-report-core
+          tags: |
+            type=raw,value=sha-${{ needs.prepare.outputs.short_sha }}
+            type=raw,value=latest,enable=${{ needs.prepare.outputs.is_latest == 'true' }}
+            type=raw,value=${{ needs.prepare.outputs.git_tag != '' && needs.prepare.outputs.git_tag || 'none' }},enable=${{ needs.prepare.outputs.git_tag != '' }}
+          labels: |
+            org.opencontainers.image.source=${{ env.OCI_SOURCE }}
+            org.opencontainers.image.title=r-report-core
+            org.opencontainers.image.description=Shared R 4.4.3 + Bioconductor 3.20 + Quarto report base
+            org.opencontainers.image.licenses=MIT
+
+      - name: Build core image
+        if: needs.prepare.outputs.build_core == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: images/core/Dockerfile
+          push: ${{ needs.prepare.outputs.push == 'true' }}
+          load: ${{ needs.prepare.outputs.push != 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          sbom: false
+          build-args: |
+            QUARTO_VERSION=${{ env.QUARTO_VERSION }}
+
+      - name: Export core manifest
+        if: needs.prepare.outputs.build_core == 'true'
+        env:
+          REF: sha-${{ needs.prepare.outputs.short_sha }}
+          PUSH: ${{ needs.prepare.outputs.push }}
+        run: |
+          set -euo pipefail
+          IMAGE="${REGISTRY}/${IMAGE_OWNER}/r-report-core:${REF}"
+          if [[ "$PUSH" == "true" ]]; then
+            docker pull "$IMAGE"
+          fi
+          docker run --rm "$IMAGE" cat /opt/ttf/manifest.json > manifest-core.json
+          docker run --rm "$IMAGE" Rscript /opt/ttf/smoke_test.R --packages /opt/ttf/packages.txt --image r-report-core --quarto
+
+      - name: Upload core manifest
+        if: needs.prepare.outputs.build_core == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: manifest-core
+          path: manifest-core.json
+          if-no-files-found: error
+
+      - name: Record core image ref
+        id: image
+        run: |
+          set -euo pipefail
+          REF="${{ needs.prepare.outputs.core_ref }}"
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          echo "image=${REGISTRY}/${IMAGE_OWNER}/r-report-core:${REF}" >> "$GITHUB_OUTPUT"
+
+  build-domains:
+    name: build-${{ matrix.domain }}
+    needs: [prepare, build-core]
+    if: needs.prepare.outputs.build_domains == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        domain: ${{ fromJSON(needs.prepare.outputs.domains) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          sudo docker system prune -af
+          df -h
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: needs.prepare.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve CORE_IMAGE
+        id: core
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CORE_REF: ${{ needs.build-core.outputs.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            echo "image=local/r-report-core:ci" >> "$GITHUB_OUTPUT"
+          else
+            echo "image=${REGISTRY}/${IMAGE_OWNER}/r-report-core:${CORE_REF}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build local core (PR domain builds only)
+        if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: images/core/Dockerfile
+          push: false
+          load: true
+          tags: local/r-report-core:ci
+          provenance: false
+          sbom: false
+          build-args: |
+            QUARTO_VERSION=${{ env.QUARTO_VERSION }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/r-report-${{ matrix.domain }}
+          tags: |
+            type=raw,value=sha-${{ needs.prepare.outputs.short_sha }}
+            type=raw,value=latest,enable=${{ needs.prepare.outputs.is_latest == 'true' }}
+            type=raw,value=${{ needs.prepare.outputs.git_tag != '' && needs.prepare.outputs.git_tag || 'none' }},enable=${{ needs.prepare.outputs.git_tag != '' }}
+          labels: |
+            org.opencontainers.image.source=${{ env.OCI_SOURCE }}
+            org.opencontainers.image.title=r-report-${{ matrix.domain }}
+            org.opencontainers.image.description=Domain report layer (${{ matrix.domain }}) FROM r-report-core
+            org.opencontainers.image.licenses=MIT
+
+      - name: Build domain image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: images/${{ matrix.domain }}/Dockerfile
+          push: ${{ needs.prepare.outputs.push == 'true' }}
+          load: ${{ needs.prepare.outputs.push != 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          sbom: false
+          build-args: |
+            CORE_IMAGE=${{ steps.core.outputs.image }}
+
+      - name: Export domain manifest
+        env:
+          REF: sha-${{ needs.prepare.outputs.short_sha }}
+          PUSH: ${{ needs.prepare.outputs.push }}
+          DOMAIN: ${{ matrix.domain }}
+        run: |
+          set -euo pipefail
+          IMAGE="${REGISTRY}/${IMAGE_OWNER}/r-report-${DOMAIN}:${REF}"
+          if [[ "$PUSH" == "true" ]]; then
+            docker pull "$IMAGE"
+          fi
+          docker run --rm "$IMAGE" cat /opt/ttf/manifest.json > "manifest-${DOMAIN}.json"
+          docker run --rm "$IMAGE" Rscript /opt/ttf/smoke_test.R --packages /opt/ttf/packages.txt --image "r-report-${DOMAIN}" --no-quarto
+
+      - name: Upload domain manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: manifest-${{ matrix.domain }}
+          path: manifest-${{ matrix.domain }}.json
+          if-no-files-found: error

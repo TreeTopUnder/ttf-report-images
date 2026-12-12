@@ -1,0 +1,16 @@
+# Optional GitHub / r-universe add-ons for r-report-microbiome.
+# Installed best-effort after packages.txt. Failures are recorded in
+# /opt/ttf/optional-github.txt and do NOT fail the image build.
+#
+# Archived on CRAN (2026); maintained on GitHub / r-universe:
+github::bgreenwell/vip
+github::bgreenwell/fastshap
+#
+# Archived on CRAN (2022-11-10). Upstream GitHub may fail to compile
+# on GCC 14 (Ubuntu 24.04 ships GCC 13/14). Leave commented unless needed:
+# github::tpq/propr
+#
+# Skipped from the default image (see README):
+#   MOFA2          — Bioconductor, but pulls basilisk + Python
+#   miaTime        — Bioconductor 3.22+ (requires R >= 4.5); not in Bioc 3.20
+#   propr          — archived CRAN; optional GitHub above

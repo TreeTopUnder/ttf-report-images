@@ -1,0 +1,15 @@
+# Appended by ttf-report-images. Posit Package Manager binary CRAN for Ubuntu 24.04 (noble).
+options(repos = c(CRAN = "https://packagemanager.posit.co/cran/__linux__/noble/latest"))
+options(HTTPUserAgent = sprintf(
+  "R/%s R (%s)",
+  getRversion(),
+  paste(getRversion(), R.version["platform"], R.version["arch"], R.version["os"])
+))
+options(pkgType = "both")
+local({
+  n <- suppressWarnings(parallel::detectCores())
+  if (is.null(n) || is.na(n) || n < 1) {
+    n <- 1L
+  }
+  options(Ncpus = n)
+})

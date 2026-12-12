@@ -1,0 +1,44 @@
+# r-report-ecoevo — packages not already in r-report-core
+# One package per line. Comments and blank lines are ignored.
+# Format: name | bioc::PkgName | github::owner/repo
+
+# CRAN — phylogenetics, popgen, pangenome viz, community ecology
+ape
+phangorn
+phytools
+castor
+tidytree
+pegas
+adegenet
+poppr
+hierfstat
+vcfR
+rhierbaps
+treedater
+micropan
+gggenes
+genoPlotR
+vegan
+permute
+picante
+iCAMP
+NST
+indicspecies
+adespatial
+betapart
+ecodist
+codyn
+hillR
+geiger
+caper
+phylolm
+corHMM
+
+# Bioconductor
+bioc::treeio
+bioc::ggtree
+bioc::ggtreeExtra
+bioc::DECIPHER
+bioc::msa
+bioc::Biostrings
+bioc::GenomicRanges
