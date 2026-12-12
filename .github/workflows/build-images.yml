@@ -46,9 +46,11 @@ jobs:
 
       - name: actionlint
         run: |
-          bash <(curl --proto '=https' --tlsv1.2 -fsSL \
-            https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
-          ./actionlint -color
+          set -euo pipefail
+          curl -fsSL -o /tmp/actionlint.tgz \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          tar -xzf /tmp/actionlint.tgz -C /tmp actionlint
+          /tmp/actionlint -color
 
       - name: Hadolint
         run: |
@@ -92,7 +94,6 @@ jobs:
         run: |
           set -euo pipefail
           SHORT_SHA="${SHA:0:7}"
-          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
           PUSH=false
           IS_LATEST=false
@@ -106,15 +107,11 @@ jobs:
           if [[ "$REF" == refs/tags/v* ]]; then
             GIT_TAG="${REF#refs/tags/}"
           fi
-          echo "push=${PUSH}" >> "$GITHUB_OUTPUT"
-          echo "is_latest=${IS_LATEST}" >> "$GITHUB_OUTPUT"
-          echo "git_tag=${GIT_TAG}" >> "$GITHUB_OUTPUT"
 
           BUILD_CORE=true
           if [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_BUILD_CORE" == "false" ]]; then
             BUILD_CORE=false
           fi
-          echo "build_core=${BUILD_CORE}" >> "$GITHUB_OUTPUT"
 
           BUILD_DOMAINS=false
           if [[ "$EVENT_NAME" == "push" || "$EVENT_NAME" == "workflow_dispatch" ]]; then
@@ -123,14 +120,13 @@ jobs:
           if [[ "$EVENT_NAME" == "pull_request" && ",${PR_LABELS}," == *",build-domains,"* ]]; then
             BUILD_DOMAINS=true
           fi
-          echo "build_domains=${BUILD_DOMAINS}" >> "$GITHUB_OUTPUT"
 
           ALL='["microbiome","rnaseq","chipseq","gwas","ecoevo"]'
           RAW="${INPUT_DOMAINS:-all}"
           RAW="${RAW,,}"
           RAW="${RAW// /}"
           if [[ -z "$RAW" || "$RAW" == "all" ]]; then
-            echo "domains=${ALL}" >> "$GITHUB_OUTPUT"
+            DOMAINS="${ALL}"
           else
             JSON="["
             FIRST=1
@@ -152,16 +148,27 @@ jobs:
               exit 1
             fi
             JSON+="]"
-            echo "domains=${JSON}" >> "$GITHUB_OUTPUT"
+            DOMAINS="${JSON}"
           fi
 
           if [[ "$BUILD_CORE" == "true" ]]; then
-            echo "core_ref=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+            CORE_REF="sha-${SHORT_SHA}"
           elif [[ -n "$GIT_TAG" ]]; then
-            echo "core_ref=${GIT_TAG}" >> "$GITHUB_OUTPUT"
+            CORE_REF="${GIT_TAG}"
           else
-            echo "core_ref=latest" >> "$GITHUB_OUTPUT"
+            CORE_REF="latest"
           fi
+
+          {
+            echo "short_sha=${SHORT_SHA}"
+            echo "push=${PUSH}"
+            echo "is_latest=${IS_LATEST}"
+            echo "git_tag=${GIT_TAG}"
+            echo "build_core=${BUILD_CORE}"
+            echo "build_domains=${BUILD_DOMAINS}"
+            echo "domains=${DOMAINS}"
+            echo "core_ref=${CORE_REF}"
+          } >> "$GITHUB_OUTPUT"
 
   build-core:
     name: build-core
@@ -258,8 +265,10 @@ jobs:
         run: |
           set -euo pipefail
           REF="${{ needs.prepare.outputs.core_ref }}"
-          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
-          echo "image=${REGISTRY}/${IMAGE_OWNER}/r-report-core:${REF}" >> "$GITHUB_OUTPUT"
+          {
+            echo "ref=${REF}"
+            echo "image=${REGISTRY}/${IMAGE_OWNER}/r-report-core:${REF}"
+          } >> "$GITHUB_OUTPUT"
 
   build-domains:
     name: build-${{ matrix.domain }}
