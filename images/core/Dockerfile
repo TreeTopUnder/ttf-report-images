@@ -94,7 +94,7 @@ RUN curl -fsSL -o /tmp/quarto.deb \
 COPY images/core/Rprofile.site /tmp/ttf-Rprofile.site
 RUN cat /tmp/ttf-Rprofile.site >> /usr/local/lib/R/etc/Rprofile.site \
  && rm /tmp/ttf-Rprofile.site \
- && Rscript -e "install.packages('pak')" \
+ && Rscript -e "install.packages('pak', repos = sprintf('https://r-lib.github.io/p/pak/stable/%s/%s/%s', .Platform[['pkgType']], R.Version()[['os']], R.Version()[['arch']]))" \
  && Rscript -e "pak::pkg_install(c('BiocManager', 'tinytex'), ask = FALSE)" \
  && Rscript -e "BiocManager::install(version = Sys.getenv('R_BIOC_VERSION', '3.20'), ask = FALSE, force = TRUE, update = FALSE)"
 
