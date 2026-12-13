@@ -100,7 +100,8 @@ KEY_LOAD <- list(
     "lme4", "glmnet", "gt", "ComplexHeatmap", "targets"
   ),
   `r-report-microbiome` = c(
-    "phyloseq", "vegan", "mia", "DESeq2", "ggtree", "tidygraph"
+    "phyloseq", "vegan", "mia", "DESeq2", "ggtree", "tidygraph",
+    "dar", "SpiecEasi", "MicroSSNet"
   ),
   `r-report-rnaseq` = c(
     "DESeq2", "tximport", "clusterProfiler", "fgsea", "EnhancedVolcano"

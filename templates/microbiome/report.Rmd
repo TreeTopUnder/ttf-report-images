@@ -590,7 +590,7 @@ if (!has_tax) {
 
 # Differential abundance consensus
 
-Runs `DESeq2`, `ANCOMBC`, `Maaslin2`, `ALDEx2`, and `corncob` when sample size allows, then writes an overlap table. `lefser` remains available as an extra LEfSe-style method.
+Runs `DESeq2`, `ANCOMBC`, `Maaslin2`, `ALDEx2`, and `corncob` when sample size allows, then writes an overlap table. `dar` adds a recipe → `step_*` → `prep` → `bake` consensus of those methods. `lefser` remains available as an extra LEfSe-style method.
 
 ```{r 06_differential_abundance}
 # SECTION_ID: 06_differential_abundance
@@ -604,6 +604,7 @@ library(ANCOMBC)
 library(Maaslin2)
 library(ALDEx2)
 library(corncob)
+library(dar)
 
 if (is.null(ps) || is.null(meta) || !group_col %in% names(meta)) {
   ttf_note("DA skipped — need phyloseq + `", group_col, "`.")
@@ -681,6 +682,24 @@ if (is.null(ps) || is.null(meta) || !group_col %in% names(meta)) {
     ttf_write_tbl(data.frame(taxon = names(cob$p_fdr), padj = unname(cob$p_fdr)), "da_corncob")
   }
 
+  dar_tbl <- tryCatch({
+    rec <- dar::recipe(ps_da, var_info = group_col, tax_info = rank) |>
+      dar::step_deseq(type = "normal", max_significance = params$alpha) |>
+      dar::step_ancom(alpha = params$alpha) |>
+      dar::step_maaslin(max_significance = params$alpha, standardize = FALSE) |>
+      dar::step_aldex(max_significance = params$alpha, mc.samples = 16) |>
+      dar::step_corncob(fdr_cutoff = params$alpha)
+    prepped <- dar::prep(rec, parallel = FALSE)
+    n_da <- length(dar::steps_ids(prepped, type = "da"))
+    baked <- dar::bake(prepped, count_cutoff = max(1L, min(2L, n_da)))
+    dar::cool(baked)
+  }, error = function(e) e)
+  if (!inherits(dar_tbl, "error") && is.data.frame(dar_tbl) && nrow(dar_tbl)) {
+    ttf_write_tbl(dar_tbl, "da_dar")
+    idcol <- if ("taxa_id" %in% names(dar_tbl)) "taxa_id" else names(dar_tbl)[[1]]
+    hits$dar <- dar_tbl[[idcol]]
+  }
+
   all_tax <- unique(unlist(hits, use.names = FALSE))
   overlap <- data.frame(taxon = all_tax, stringsAsFactors = FALSE)
   for (nm in names(hits)) overlap[[nm]] <- overlap$taxon %in% hits[[nm]]
@@ -735,6 +754,65 @@ if (!isTRUE(params$run_network)) {
       ggraph::geom_node_text(aes(label = name), repel = TRUE, size = 2.5) +
       labs(title = "Taxon co-occurrence (|Spearman| >= 0.4)")
     print(ttf_ggsave(p, "cooccurrence_network", width = 9, height = 7))
+  }
+}
+```
+
+<!-- SECTION: 07a_single_sample_network | OPTIONAL: true | CLIENT_OFFERING: Single-sample networks -->
+
+# Single-sample networks
+
+Toggled with `params$run_network`. `MicroSSNet::ssn_pipeline()` with `ssn_method = "ssPCC"` (not LIONESS / SpiecEasi). Writes node weights when phyloseq + `group_col` are present.
+
+```{r 07a_single_sample_network}
+# SECTION_ID: 07a_single_sample_network
+# CLIENT_OFFERING: Single-sample networks
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: ps; meta; group_col; params$run_network; tax_rank
+# OUTPUTS: results/tables/ssn_node_weights.tsv; results/rds/ssn_sow.rds
+if (!isTRUE(params$run_network)) {
+  ttf_note("Single-sample network is off (`params$run_network = FALSE`).")
+} else if (is.null(ps) || is.null(meta) || !group_col %in% names(meta)) {
+  ttf_note("Single-sample network skipped — need phyloseq + `", group_col, "`.")
+} else if (phyloseq::nsamples(ps) < 4L || phyloseq::ntaxa(ps) < 5L) {
+  ttf_note("Single-sample network skipped — need at least 4 samples and 5 taxa.")
+} else {
+  ssn_dir <- file.path(results_root, "microssnet")
+  fs::dir_create(ssn_dir)
+  sow <- tryCatch({
+    library(MicroSSNet)
+    old_wd <- getwd()
+    on.exit(setwd(old_wd), add = TRUE)
+    setwd(ssn_dir)
+    MicroSSNet::ssn_pipeline(
+      table1 = ps,
+      group_df = NULL,
+      vscol1 = group_col,
+      vscol2 = group_col,
+      ssn_method = "ssPCC",
+      control = "all",
+      top = 0,
+      pvl_threshold = params$min_prevalence,
+      r_threshold = 0.3,
+      scale = TRUE,
+      save = TRUE,
+      pca = FALSE,
+      pcoa = FALSE,
+      limma = FALSE,
+      property = FALSE,
+      phyloseq_tax_rank = params$tax_rank,
+      phyloseq_transform = "none"
+    )
+  }, error = function(e) e)
+  if (inherits(sow, "error")) {
+    ttf_note("MicroSSNet ssn_pipeline skipped: ", conditionMessage(sow))
+  } else if (is.data.frame(sow) && nrow(sow)) {
+    ttf_write_tbl(sow, "ssn_node_weights")
+    ttf_save_rds(sow, "ssn_sow")
+    cat("MicroSSNet node-weight rows: ", nrow(sow), "\n", sep = "")
+  } else {
+    ttf_note("MicroSSNet ssn_pipeline returned no node weights.")
   }
 }
 ```
@@ -914,8 +992,8 @@ if (!isTRUE(params$run_survival)) {
 - **Alpha:** Observed, Shannon, Simpson, Chao1, ACE, Pielou; Wilcoxon/Kruskal; `lmer` if `subject` is present.
 - **Beta:** Bray–Curtis, Jaccard, Aitchison CLR, UniFrac; PCoA/NMDS; `adonis2`; `betadisper`; `MMUPHin`/`sva` if `batch` exists.
 - **Composition:** `microViz`, `ComplexHeatmap`, `microbiome::core_members`.
-- **DA consensus:** DESeq2, ANCOMBC2, Maaslin2, ALDEx2, corncob.
-- **Optional:** Spearman networks; SIAMCAT + ranger + tidymodels; PICRUSt2/`ggpicrust2`/`clusterProfiler`; Cox/KM.
+- **DA consensus:** DESeq2, ANCOMBC2, Maaslin2, ALDEx2, corncob; `dar` recipe/`prep`/`bake` overlap.
+- **Optional:** Spearman networks; `MicroSSNet` ssPCC single-sample networks; SIAMCAT + ranger + tidymodels; PICRUSt2/`ggpicrust2`/`clusterProfiler`; Cox/KM.
 - **TODO(BSA):** name the ASV pipeline, reference DB (SILVA/GTDB/UHGG), and whether counts were rarefied for DA (this template does **not** rarefy for DA).
 
 ## Limitations
