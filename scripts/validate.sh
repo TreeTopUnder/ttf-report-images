@@ -10,6 +10,9 @@ fail=0
 echo "==> packages.txt, Dockerfiles, secrets"
 python3 "$root/scripts/validate.py" || fail=1
 
+echo "==> report templates"
+python3 "$root/scripts/validate_templates.py" || fail=1
+
 echo "==> YAML parse (.github/workflows)"
 if command -v ruby >/dev/null 2>&1; then
   while IFS= read -r -d '' f; do

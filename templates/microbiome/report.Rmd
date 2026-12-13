@@ -1,0 +1,946 @@
+---
+title: "`r params$project_title`"
+author: "`r params$client_name`"
+date: "`r if (nzchar(params$analysis_date)) params$analysis_date else format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    df_print: paged
+    theme: flatly
+    number_sections: true
+    self_contained: true
+params:
+  project_title: "Microbiome downstream analysis"
+  client_name: "Client"
+  analysis_date: ""
+  input_dir: ""
+  metadata_file: "metadata.csv"
+  group_col: "group"
+  contrast: "Treatment,Control"
+  covariates: ""
+  alpha: 0.05
+  tax_rank: "Genus"
+  min_prevalence: 0.1
+  min_lib_size: 1000
+  sample_id_col: "sample_id"
+  subject_col: "subject"
+  batch_col: "batch"
+  time_col: "time"
+  event_col: "event"
+  results_dir: "results"
+  run_network: true
+  run_ml: true
+  run_functional: true
+  run_survival: true
+---
+
+<!--
+INPUT_OUTPUT_CONTRACT
+domain: microbiome
+image: ghcr.io/treetopunder/r-report-microbiome:latest
+upstream: nf-core/ampliseq | DADA2 | QIIME 2 | MetaPhlAn | HUMAnN | PICRUSt2
+sample_id_rule: metadata[[params$sample_id_col]] (else first column) must match phyloseq sample_names / count-table column names (case-sensitive).
+input_layout: |
+  <input_dir>/metadata.csv          required columns: sample_id, group; optional: subject, batch, time, event, is_neg, dna_conc
+  <input_dir>/phyloseq.rds          OR counts.csv + taxonomy.csv [+ tree.nwk] OR *.biom
+  <input_dir>/counts.csv            taxon_id column + one column per sample (integers)
+  <input_dir>/taxonomy.csv          taxon_id + Kingdom..Species (or SILVA/GTDB ranks)
+  <input_dir>/tree.nwk              optional rooted Newick
+  <input_dir>/pred_metagenome_unstrat.tsv   optional PICRUSt2 KO/pathway table (samples as columns)
+outputs: |
+  report.html
+  results/tables/*.tsv
+  results/figures/*.png
+  results/figures/*.pdf
+  results/rds/*.rds
+-->
+
+## Input & Output Contract
+
+This template is a **superset**. BSA deletes any `SAFE_TO_REMOVE: yes` chunk (or sets its `params$run_*` toggle to `false`) rather than inventing new analyses. Do not add packages beyond `r-report-core` + `r-report-microbiome`.
+
+| Role | Path / columns |
+| --- | --- |
+| Image | `ghcr.io/treetopunder/r-report-microbiome:latest` |
+| Upstream | nf-core/ampliseq, DADA2, QIIME 2, MetaPhlAn, HUMAnN, PICRUSt2 |
+| Metadata | `params$metadata_file` (default `metadata.csv`): `sample_id`, `params$group_col`; optional `subject`, `batch`, `time`, `event`, `is_neg`, `dna_conc` |
+| Counts | `phyloseq.rds` **or** `counts.csv` + `taxonomy.csv` **or** `*.biom`; optional `tree.nwk` |
+| IDs | Sample IDs in metadata must **exactly** match phyloseq `sample_names()` / count-table headers |
+| Functional | `pred_metagenome_unstrat.tsv` (PICRUSt2) when `params$run_functional` |
+| Outputs | `report.html`; `results/tables/*.tsv`; `results/figures/*.png`+`.pdf`; `results/rds/*.rds` |
+
+<!-- SECTION: 00_setup_params | OPTIONAL: false | CLIENT_OFFERING: Setup and parameters -->
+
+# Setup and parameters
+
+```{r 00_setup_params}
+# SECTION_ID: 00_setup_params
+# CLIENT_OFFERING: Setup and parameters
+# DEPENDS_ON: none
+# SAFE_TO_REMOVE: no
+# INPUTS: YAML params
+# OUTPUTS: results/{tables,figures,rds}/; helper functions ttf_*; contrast_levels; covariate_cols
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(knitr)
+  library(jsonlite)
+  library(janitor)
+  library(gtsummary)
+  library(fs)
+})
+
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 8,
+  fig.height = 5,
+  dpi = 120
+)
+theme_set(theme_bw(base_size = 12))
+set.seed(1)
+
+ttf_nz <- function(x) {
+  is.character(x) && length(x) == 1L && !is.na(x) && nzchar(x)
+}
+
+ttf_has_input_dir <- function() {
+  ttf_nz(params$input_dir) && dir.exists(params$input_dir)
+}
+
+ttf_meta_path <- function() {
+  mf <- params$metadata_file
+  if (!ttf_nz(mf)) return(NA_character_)
+  if (file.exists(mf)) return(mf)
+  if (ttf_has_input_dir()) {
+    cand <- file.path(params$input_dir, mf)
+    if (file.exists(cand)) return(cand)
+  }
+  NA_character_
+}
+
+ttf_find <- function(names, recursive = TRUE) {
+  if (!ttf_has_input_dir()) return(NA_character_)
+  direct <- file.path(params$input_dir, names)
+  hit <- direct[file.exists(direct)]
+  if (length(hit)) return(hit[[1]])
+  found <- list.files(
+    params$input_dir,
+    pattern = paste0("^(", paste(gsub("\\.", "\\\\.", names), collapse = "|"), ")$"),
+    recursive = recursive, full.names = TRUE, ignore.case = TRUE
+  )
+  if (length(found)) found[[1]] else NA_character_
+}
+
+ttf_find_pattern <- function(pattern, recursive = TRUE) {
+  if (!ttf_has_input_dir()) return(character())
+  list.files(params$input_dir, pattern = pattern, recursive = recursive, full.names = TRUE)
+}
+
+ttf_read_table <- function(path) {
+  ext <- tolower(tools::file_ext(sub("\\.gz$", "", path)))
+  if (ext %in% c("xlsx", "xls")) {
+    janitor::clean_names(readxl::read_excel(path))
+  } else if (ext == "rds") {
+    readRDS(path)
+  } else if (ext == "parquet") {
+    janitor::clean_names(as.data.frame(arrow::read_parquet(path)))
+  } else if (ext %in% c("tsv", "txt")) {
+    janitor::clean_names(read_tsv(path, show_col_types = FALSE))
+  } else {
+    janitor::clean_names(read_csv(path, show_col_types = FALSE))
+  }
+}
+
+ttf_split_csv <- function(x) {
+  if (!ttf_nz(as.character(x)[1])) return(character())
+  trimws(unlist(strsplit(as.character(x)[1], ",", fixed = TRUE), use.names = FALSE))
+}
+
+ttf_contrast <- function(x) {
+  # TODO(BSA): prefer "case,control"
+  x <- as.character(x)[1]
+  if (grepl(",", x, fixed = TRUE)) {
+    parts <- ttf_split_csv(x)
+  } else if (grepl("\\s+vs\\.?\\s+", x, ignore.case = TRUE)) {
+    parts <- trimws(unlist(strsplit(x, "\\s+vs\\.?\\s+", perl = TRUE), use.names = FALSE))
+  } else {
+    parts <- trimws(unlist(strsplit(x, "-", fixed = TRUE), use.names = FALSE))
+  }
+  if (length(parts) != 2L) {
+    warning("Could not parse params$contrast=", x, call. = FALSE)
+    return(c(NA_character_, NA_character_))
+  }
+  parts
+}
+
+ttf_note <- function(...) {
+  knitr::asis_output(paste0("\n\n> ", paste0(..., collapse = ""), "\n\n"))
+}
+
+ttf_ensure_results <- function() {
+  root <- if (ttf_nz(params$results_dir)) params$results_dir else "results"
+  fs::dir_create(file.path(root, c("tables", "figures", "rds")))
+  root
+}
+
+ttf_write_tbl <- function(x, name) {
+  path <- file.path(ttf_ensure_results(), "tables", paste0(name, ".tsv"))
+  utils::write.table(as.data.frame(x), path, sep = "\t", quote = FALSE, row.names = FALSE)
+  path
+}
+
+ttf_ggsave <- function(p, name, width = 8, height = 5) {
+  if (!inherits(p, "ggplot")) return(invisible(p))
+  root <- ttf_ensure_results()
+  ggplot2::ggsave(file.path(root, "figures", paste0(name, ".png")), p, width = width, height = height, dpi = 120)
+  ggplot2::ggsave(file.path(root, "figures", paste0(name, ".pdf")), p, width = width, height = height)
+  p
+}
+
+ttf_save_rds <- function(x, name) {
+  path <- file.path(ttf_ensure_results(), "rds", paste0(name, ".rds"))
+  saveRDS(x, path)
+  path
+}
+
+ttf_otu_matrix <- function(ps, taxa_as_rows = TRUE) {
+  otu_m <- as(phyloseq::otu_table(ps), "matrix")
+  if (phyloseq::taxa_are_rows(ps) != taxa_as_rows) {
+    otu_m <- t(otu_m)
+  }
+  otu_m
+}
+
+params$analysis_date <- if (ttf_nz(params$analysis_date)) params$analysis_date else format(Sys.Date(), "%Y-%m-%d")
+contrast_levels <- ttf_contrast(params$contrast)
+covariate_cols <- ttf_split_csv(params$covariates)
+group_col <- params$group_col
+results_root <- ttf_ensure_results()
+
+cat("Project: ", params$project_title, "\n", sep = "")
+cat("Client: ", params$client_name, " | date: ", params$analysis_date, "\n", sep = "")
+cat("input_dir: ", if (ttf_has_input_dir()) params$input_dir else "(not set)", "\n", sep = "")
+cat("group_col: ", group_col, " | contrast: ", paste(contrast_levels, collapse = " vs "), "\n", sep = "")
+cat("results: ", results_root, "\n", sep = "")
+```
+
+<!-- SECTION: 01_ingest_qc | OPTIONAL: false | CLIENT_OFFERING: Ingest, decontam, rarefaction, prevalence filter -->
+
+# Ingest and QC
+
+Loads phyloseq / BIOM / count tables; applies library-size filters, `decontam` on negative controls, prevalence filtering, and rarefaction / depth curves (`vegan`, `iNEXT`).
+
+```{r 01_ingest_qc}
+# SECTION_ID: 01_ingest_qc
+# CLIENT_OFFERING: Ingest, decontam, rarefaction, prevalence filter
+# DEPENDS_ON: 00_setup_params
+# SAFE_TO_REMOVE: no
+# INPUTS: params$input_dir phyloseq.rds | counts.csv+taxonomy.csv | *.biom | tree.nwk; metadata.csv; optional is_neg/dna_conc
+# OUTPUTS: ps; meta; results/rds/phyloseq_qc.rds; results/tables/library_sizes.tsv; results/figures/library_sizes.*, rarefaction.*
+library(phyloseq)
+library(biomformat)
+library(decontam)
+library(vegan)
+library(iNEXT)
+library(ape)
+
+ps <- NULL
+meta <- NULL
+
+if (!ttf_has_input_dir()) {
+  ttf_note("No `params$input_dir`. Point it at client data (see Input & Output Contract) and re-render.")
+} else {
+  rds_hit <- ttf_find(c("phyloseq.rds", "ps.rds", "physeq.rds", "tse.rds"))
+  biom_hit <- {
+    b <- ttf_find_pattern("\\.biom$")
+    if (length(b)) b[[1]] else NA_character_
+  }
+  count_hit <- ttf_find(c("counts.csv", "counts.tsv", "otu_table.csv", "asv_table.csv", "feature_table.csv", "otu_table.tsv"))
+  tax_hit <- ttf_find(c("taxonomy.csv", "taxonomy.tsv", "tax_table.csv"))
+  tree_hit <- ttf_find(c("tree.nwk", "tree.newick", "phylo.tree", "rooted.nwk"))
+  meta_hit <- ttf_meta_path()
+
+  if (ttf_nz(rds_hit)) {
+    obj <- readRDS(rds_hit)
+    if (inherits(obj, "phyloseq")) {
+      ps <- obj
+    } else {
+      library(mia)
+      # TODO(BSA): TreeSummarizedExperiment / mia objects
+      ps <- mia::convertToPhyloseq(obj)
+    }
+  } else if (ttf_nz(biom_hit)) {
+    biom <- biomformat::read_biom(biom_hit)
+    otu <- as(biomformat::biom_data(biom), "matrix")
+    tax <- tryCatch(as(biomformat::observation_metadata(biom), "matrix"), error = function(e) NULL)
+    otu_tab <- phyloseq::otu_table(otu, taxa_are_rows = TRUE)
+    ps <- if (!is.null(tax)) phyloseq::phyloseq(otu_tab, phyloseq::tax_table(as.matrix(tax))) else phyloseq::phyloseq(otu_tab)
+  } else if (ttf_nz(count_hit)) {
+    counts <- ttf_read_table(count_hit)
+    # TODO(BSA): first column = taxon ID; remaining columns = samples
+    mat <- as.matrix(counts[-1])
+    rownames(mat) <- as.character(counts[[1]])
+    storage.mode(mat) <- "numeric"
+    tax_tab <- NULL
+    if (ttf_nz(tax_hit)) {
+      tax_df <- as.data.frame(ttf_read_table(tax_hit))
+      rownames(tax_df) <- as.character(tax_df[[1]])
+      tax_df[[1]] <- NULL
+      tax_tab <- phyloseq::tax_table(as.matrix(tax_df))
+    }
+    ps <- phyloseq::phyloseq(phyloseq::otu_table(mat, taxa_are_rows = TRUE), tax_tab)
+  } else {
+    ttf_note("No phyloseq / BIOM / count table under `", params$input_dir, "`.")
+  }
+
+  if (!is.null(ps) && ttf_nz(meta_hit)) {
+    meta <- as.data.frame(ttf_read_table(meta_hit))
+    id_col <- if (params$sample_id_col %in% names(meta)) params$sample_id_col else names(meta)[1]
+    rownames(meta) <- as.character(meta[[id_col]])
+    common <- intersect(phyloseq::sample_names(ps), rownames(meta))
+    if (!length(common)) {
+      ttf_note("No overlapping sample IDs between counts and metadata. IDs must match exactly.")
+    } else {
+      ps <- phyloseq::prune_samples(common, ps)
+      sample_data(ps) <- phyloseq::sample_data(meta[common, , drop = FALSE])
+    }
+  } else if (!is.null(ps)) {
+    meta <- tryCatch(as.data.frame(phyloseq::sample_data(ps)), error = function(e) NULL)
+  }
+
+  if (!is.null(ps) && ttf_nz(tree_hit)) {
+    phyloseq::phy_tree(ps) <- ape::read.tree(tree_hit)
+  }
+
+  if (!is.null(ps)) {
+    lib_sizes <- phyloseq::sample_sums(ps)
+    qc_lib <- data.frame(sample = names(lib_sizes), library_size = as.numeric(lib_sizes), stringsAsFactors = FALSE)
+    ttf_write_tbl(qc_lib, "library_sizes")
+    p_lib <- ggplot(qc_lib, aes(x = library_size)) +
+      geom_histogram(bins = 30, fill = "grey50", color = "white") +
+      scale_x_log10() +
+      labs(title = "Library sizes", x = "Reads", y = "Samples")
+    print(ttf_ggsave(p_lib, "library_sizes"))
+    keep_samples <- lib_sizes >= params$min_lib_size
+    if (any(!keep_samples)) {
+      message("Dropping ", sum(!keep_samples), " samples below min_lib_size=", params$min_lib_size)
+      ps <- phyloseq::prune_samples(keep_samples, ps)
+    }
+
+    otu_m <- ttf_otu_matrix(ps, taxa_as_rows = TRUE)
+    prevalence <- rowMeans(otu_m > 0)
+    keep_taxa <- prevalence >= params$min_prevalence | rowSums(otu_m) > stats::quantile(rowSums(otu_m), 0.9)
+    ps <- phyloseq::prune_taxa(keep_taxa, ps)
+    meta <- tryCatch(as.data.frame(phyloseq::sample_data(ps)), error = function(e) meta)
+
+    if (!is.null(meta) && ("is_neg" %in% names(meta) || "is_control" %in% names(meta))) {
+      neg <- if ("is_neg" %in% names(meta)) as.logical(meta$is_neg) else as.logical(meta$is_control)
+      conc <- if ("dna_conc" %in% names(meta)) as.numeric(meta$dna_conc) else NULL
+      contam <- decontam::isContaminant(ps, method = if (is.null(conc)) "prevalence" else "combined", neg = neg, conc = conc)
+      ttf_write_tbl(contam, "decontam_scores")
+      ps <- phyloseq::prune_taxa(!contam$contaminant, ps)
+      cat("decontam removed ", sum(contam$contaminant, na.rm = TRUE), " taxa\n", sep = "")
+    } else {
+      ttf_note("No `is_neg` / `is_control` column — skipped decontam. TODO(BSA): add extraction blanks.")
+    }
+
+    otu_s <- t(ttf_otu_matrix(ps, taxa_as_rows = TRUE))
+    invisible(vegan::rarecurve(otu_s, step = max(1, floor(min(rowSums(otu_s)) / 20)), label = FALSE))
+    grDevices::dev.copy(grDevices::png, filename = file.path(results_root, "figures", "rarefaction.png"), width = 8, height = 5, units = "in", res = 120)
+    grDevices::dev.off()
+    inext_in <- lapply(seq_len(min(12L, nrow(otu_s))), function(i) as.numeric(otu_s[i, otu_s[i, ] > 0]))
+    names(inext_in) <- rownames(otu_s)[seq_along(inext_in)]
+    if (length(inext_in) >= 2L) {
+      inx <- iNEXT::iNEXT(inext_in, q = c(0, 1), datatype = "abundance", endpoint = max(rowSums(otu_s)))
+      p_in <- iNEXT::ggiNEXT(inx, type = 1)
+      print(ttf_ggsave(p_in, "rarefaction_inext", width = 9, height = 6))
+    }
+
+    meta <- tryCatch(as.data.frame(phyloseq::sample_data(ps)), error = function(e) meta)
+    ttf_save_rds(ps, "phyloseq_qc")
+    cat("Samples: ", phyloseq::nsamples(ps), " | taxa: ", phyloseq::ntaxa(ps), "\n", sep = "")
+  }
+}
+```
+
+<!-- SECTION: 02_cohort_summary | OPTIONAL: false | CLIENT_OFFERING: Cohort summary -->
+
+# Cohort summary
+
+```{r 02_cohort_summary}
+# SECTION_ID: 02_cohort_summary
+# CLIENT_OFFERING: Cohort summary
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: meta; params$group_col
+# OUTPUTS: results/tables/cohort_summary.tsv (via gtsummary export)
+if (is.null(meta) || !nrow(meta)) {
+  ttf_note("No sample metadata. Provide `", params$metadata_file, "`.")
+} else if (!group_col %in% names(meta)) {
+  # TODO(BSA): set params$group_col
+  ttf_note("`", group_col, "` is not in metadata. Columns: ", paste(names(meta), collapse = ", "))
+} else {
+  tbl <- gtsummary::tbl_summary(meta, by = all_of(group_col), missing = "ifany") %>%
+    gtsummary::add_overall() %>%
+    gtsummary::add_n()
+  if (length(unique(meta[[group_col]])) == 2L) tbl <- gtsummary::add_p(tbl)
+  gtsummary::as_tibble(tbl) %>% ttf_write_tbl("cohort_summary")
+  tbl
+}
+```
+
+<!-- SECTION: 03_alpha_diversity | OPTIONAL: false | CLIENT_OFFERING: Alpha diversity -->
+
+# Alpha diversity
+
+Multi-metric richness/evenness (`phyloseq` / `vegan`), group tests, and mixed models (`lme4` / `lmerTest`) when `params$subject_col` is present.
+
+```{r 03_alpha_diversity}
+# SECTION_ID: 03_alpha_diversity
+# CLIENT_OFFERING: Alpha diversity
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: ps; meta; optional subject_col for repeated measures
+# OUTPUTS: results/tables/alpha_diversity.tsv; results/figures/alpha_diversity.*; alpha
+library(vegan)
+library(ggpubr)
+library(lme4)
+library(lmerTest)
+library(broom.mixed)
+
+if (is.null(ps)) {
+  ttf_note("Alpha diversity skipped — no phyloseq object.")
+} else {
+  alpha <- phyloseq::estimate_richness(ps, measures = c("Observed", "Shannon", "Simpson", "Chao1", "ACE"))
+  otu_s <- t(ttf_otu_matrix(ps, taxa_as_rows = TRUE))
+  alpha$Pielou <- alpha$Shannon / log(pmax(alpha$Observed, 2))
+  alpha$sample <- rownames(alpha)
+  alpha <- merge(alpha, meta, by.x = "sample", by.y = "row.names", all.x = TRUE)
+  ttf_write_tbl(alpha, "alpha_diversity")
+  ttf_save_rds(alpha, "alpha_diversity")
+
+  if (group_col %in% names(alpha)) {
+    long <- pivot_longer(alpha, cols = c("Observed", "Shannon", "Simpson", "Pielou"), names_to = "metric", values_to = "value")
+    p <- ggpubr::ggboxplot(long, x = group_col, y = "value", fill = group_col, facet.by = "metric", outlier.shape = NA) +
+      ggpubr::stat_compare_means() +
+      theme(legend.position = "none") +
+      labs(title = "Alpha diversity", x = group_col, y = NULL)
+    print(ttf_ggsave(p, "alpha_diversity", width = 10, height = 6))
+    nlev <- length(unique(stats::na.omit(alpha[[group_col]])))
+    if (nlev == 2L) print(stats::wilcox.test(stats::as.formula(paste("Shannon ~", group_col)), data = alpha))
+    if (nlev > 2L) print(stats::kruskal.test(stats::as.formula(paste("Shannon ~", group_col)), data = alpha))
+    print(stats::pairwise.wilcox.test(alpha$Shannon, alpha[[group_col]], p.adjust.method = "BH"))
+
+    subj <- params$subject_col
+    if (subj %in% names(alpha) && length(unique(alpha[[subj]])) < nrow(alpha)) {
+      fit <- lmerTest::lmer(stats::as.formula(paste("Shannon ~", group_col, "+ (1 |", subj, ")")), data = alpha)
+      print(summary(fit))
+      ttf_write_tbl(broom.mixed::tidy(fit), "alpha_shannon_lmer")
+    } else {
+      ttf_note("No repeated-measures `", subj, "` column — skipped lmer. TODO(BSA): set params$subject_col for longitudinal designs.")
+    }
+  }
+}
+```
+
+<!-- SECTION: 04_beta_diversity | OPTIONAL: false | CLIENT_OFFERING: Beta diversity -->
+
+# Beta diversity
+
+Bray–Curtis, Jaccard, Aitchison (CLR), UniFrac; PCoA / NMDS; `adonis2` PERMANOVA; `betadisper`; batch check (`MMUPHin` / `sva`).
+
+```{r 04_beta_diversity}
+# SECTION_ID: 04_beta_diversity
+# CLIENT_OFFERING: Beta diversity
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: ps; meta; optional tree, batch_col
+# OUTPUTS: results/tables/permanova.tsv; results/figures/pcoa_bray.*; results/rds/beta_distances.rds
+library(vegan)
+library(ape)
+library(zCompositions)
+library(compositions)
+library(GUniFrac)
+library(MMUPHin)
+library(sva)
+
+if (is.null(ps)) {
+  ttf_note("Beta diversity skipped — no phyloseq object.")
+} else {
+  otu_s <- t(ttf_otu_matrix(ps, taxa_as_rows = TRUE))
+  rel <- sweep(otu_s, 1, pmax(rowSums(otu_s), 1), "/")
+  dist_bray <- vegan::vegdist(rel, method = "bray")
+  dist_jac <- vegan::vegdist(otu_s > 0, method = "jaccard")
+  clr_x <- compositions::clr(zCompositions::cmultRepl(otu_s, method = "CZM", output = "p-counts"))
+  dist_aitch <- stats::dist(clr_x)
+  dists <- list(bray = dist_bray, jaccard = dist_jac, aitchison = dist_aitch)
+
+  tree_ok <- tryCatch({ phyloseq::phy_tree(ps); TRUE }, error = function(e) FALSE)
+  if (isTRUE(tree_ok)) {
+    uf <- GUniFrac::GUniFrac(otu_s, phyloseq::phy_tree(ps), alpha = c(0, 0.5, 1))$unifracs
+    dists$unifrac_w <- stats::as.dist(uf[, , "d_1"])
+    dists$unifrac_uw <- stats::as.dist(uf[, , "d_UW"])
+  }
+
+  ttf_save_rds(dists, "beta_distances")
+  pc <- ape::pcoa(dist_bray)
+  scores <- as.data.frame(pc$vectors[, 1:2])
+  names(scores) <- c("PCoA1", "PCoA2")
+  scores$sample <- rownames(scores)
+  scores <- merge(scores, meta, by.x = "sample", by.y = "row.names", all.x = TRUE)
+  var_exp <- round(100 * pc$values$Relative_eig[1:2], 1)
+  if (group_col %in% names(scores)) {
+    p <- ggplot(scores, aes(PCoA1, PCoA2, color = .data[[group_col]])) +
+      geom_point(size = 3, alpha = 0.85) +
+      labs(title = "Bray–Curtis PCoA", x = paste0("PCoA1 (", var_exp[[1]], "%)"), y = paste0("PCoA2 (", var_exp[[2]], "%)"))
+    print(ttf_ggsave(p, "pcoa_bray"))
+  }
+  nmds <- vegan::metaMDS(dist_bray, k = 2, trymax = 20)
+  cat("NMDS stress: ", round(nmds$stress, 3), "\n", sep = "")
+
+  perm_rows <- list()
+  if (!is.null(meta) && group_col %in% names(meta)) {
+    rhs <- paste(c(group_col, covariate_cols), collapse = " + ")
+    for (nm in names(dists)) {
+      perm <- vegan::adonis2(stats::as.formula(paste("dists[[nm]] ~", rhs)), data = meta, permutations = 999)
+      perm_rows[[nm]] <- data.frame(distance = nm, term = rownames(perm), as.data.frame(perm), stringsAsFactors = FALSE)
+      print(perm)
+    }
+    ttf_write_tbl(do.call(rbind, perm_rows), "permanova")
+    print(stats::anova(vegan::betadisper(dist_bray, meta[[group_col]])))
+  }
+
+  batch <- params$batch_col
+  if (!is.null(meta) && batch %in% names(meta) && length(unique(meta[[batch]])) > 1L) {
+    adj <- MMUPHin::adjust_batch(feature_abd = t(otu_s), batch = batch, data = meta, covariates = group_col)
+    ttf_save_rds(adj, "mmuphin_adjusted")
+    cat("MMUPHin batch-adjusted feature matrix saved.\n")
+    # TODO(BSA): ComBat_seq on integer counts if MMUPHin is not appropriate
+    invisible(sva::ComBat(t(clr_x), batch = meta[[batch]]))
+  } else {
+    ttf_note("No `", batch, "` column with 2+ levels — skipped MMUPHin/sva batch correction.")
+  }
+}
+```
+
+<!-- SECTION: 05_taxonomic_composition | OPTIONAL: false | CLIENT_OFFERING: Taxonomic composition and core microbiome -->
+
+# Taxonomic composition and core microbiome
+
+Stacked bars and ordination via `microViz`; `ComplexHeatmap`; core members via `microbiome`.
+
+```{r 05_taxonomic_composition}
+# SECTION_ID: 05_taxonomic_composition
+# CLIENT_OFFERING: Taxonomic composition and core microbiome
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: ps with tax_table; params$tax_rank
+# OUTPUTS: results/tables/core_taxa.tsv; results/figures/composition_bars.*; results/rds/ps_rank.rds
+library(microViz)
+library(microbiome)
+library(ComplexHeatmap)
+library(circlize)
+
+has_tax <- !is.null(ps) && !inherits(try(phyloseq::tax_table(ps), silent = TRUE), "try-error")
+if (!has_tax) {
+  ttf_note("Composition skipped — need phyloseq with taxonomy.")
+} else {
+  rank <- params$tax_rank
+  ranks <- colnames(phyloseq::tax_table(ps))
+  if (!rank %in% ranks) {
+    ttf_note("`", rank, "` not in tax_table. Available: ", paste(ranks, collapse = ", "))
+  } else {
+    ps_rank <- phyloseq::tax_glom(ps, taxrank = rank, NArm = FALSE)
+    ttf_save_rds(ps_rank, "ps_rank")
+    p_bar <- tryCatch(
+      microViz::comp_barplot(microViz::tax_fix(ps), tax_level = rank, n_taxa = 12, facet_by = if (group_col %in% names(meta)) group_col else NULL),
+      error = function(e) NULL
+    )
+    if (!is.null(p_bar)) print(ttf_ggsave(p_bar, "composition_bars", width = 10, height = 5))
+    p_ord <- tryCatch({
+      microViz::tax_fix(ps) %>%
+        microViz::tax_agg(rank) %>%
+        microViz::tax_transform("compositional") %>%
+        microViz::ord_calc("PCoA") %>%
+        microViz::ord_plot(color = group_col)
+    }, error = function(e) NULL)
+    if (!is.null(p_ord)) print(ttf_ggsave(p_ord, "microviz_pcoa"))
+
+    ps_rel <- phyloseq::transform_sample_counts(ps_rank, function(x) x / sum(x))
+    otu_r <- ttf_otu_matrix(ps_rel, taxa_as_rows = TRUE)
+    tax_r <- as.data.frame(phyloseq::tax_table(ps_rel))
+    rownames(otu_r) <- make.unique(ifelse(is.na(tax_r[[rank]]) | tax_r[[rank]] == "", "Unassigned", as.character(tax_r[[rank]])))
+    top_n <- names(sort(rowMeans(otu_r), decreasing = TRUE))[seq_len(min(20L, nrow(otu_r)))]
+    annot <- if (!is.null(meta) && group_col %in% names(meta)) meta[, group_col, drop = FALSE] else NULL
+    grDevices::png(file.path(results_root, "figures", "composition_heatmap.png"), width = 8, height = 7, units = "in", res = 120)
+    draw(ComplexHeatmap::Heatmap(otu_r[top_n, , drop = FALSE], name = "rel", show_column_names = FALSE, top_annotation = if (!is.null(annot)) ComplexHeatmap::HeatmapAnnotation(df = annot) else NULL))
+    grDevices::dev.off()
+
+    core <- microbiome::core_members(ps_rel, detection = 0.001, prevalence = 0.5)
+    ttf_write_tbl(data.frame(taxon = core), "core_taxa")
+    cat("Core taxa at 0.1% detection / 50% prevalence: ", length(core), "\n", sep = "")
+  }
+}
+```
+
+<!-- SECTION: 06_differential_abundance | OPTIONAL: false | CLIENT_OFFERING: Differential abundance consensus -->
+
+# Differential abundance consensus
+
+Runs `DESeq2`, `ANCOMBC`, `Maaslin2`, `ALDEx2`, and `corncob` when sample size allows, then writes an overlap table. `lefser` remains available as an extra LEfSe-style method.
+
+```{r 06_differential_abundance}
+# SECTION_ID: 06_differential_abundance
+# CLIENT_OFFERING: Differential abundance consensus
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: ps; meta; group_col; contrast; covariates; tax_rank
+# OUTPUTS: results/tables/da_*.tsv; results/tables/da_consensus_overlap.tsv; results/figures/da_deseq2_volcano.*; results/rds/da_consensus.rds
+library(DESeq2)
+library(ANCOMBC)
+library(Maaslin2)
+library(ALDEx2)
+library(corncob)
+
+if (is.null(ps) || is.null(meta) || !group_col %in% names(meta)) {
+  ttf_note("DA skipped — need phyloseq + `", group_col, "`.")
+} else {
+  rank <- params$tax_rank
+  ps_da <- tryCatch(phyloseq::tax_glom(ps, taxrank = rank, NArm = TRUE), error = function(e) ps)
+  hits <- list()
+
+  dds <- phyloseq::phyloseq_to_deseq2(ps_da, stats::as.formula(paste("~", paste(c(covariate_cols, group_col), collapse = " + "))))
+  if (all(!is.na(contrast_levels)) && all(contrast_levels %in% as.character(dds[[group_col]]))) {
+    dds[[group_col]] <- factor(dds[[group_col]], levels = c(contrast_levels[[2]], contrast_levels[[1]]))
+  } else {
+    dds[[group_col]] <- factor(dds[[group_col]])
+  }
+  dds <- DESeq2::DESeq(dds, sfType = "poscounts")
+  coef_name <- DESeq2::resultsNames(dds)
+  res <- as.data.frame(DESeq2::results(dds, name = coef_name[length(coef_name)], alpha = params$alpha))
+  res$taxon <- rownames(res)
+  ttf_write_tbl(res, "da_deseq2")
+  hits$DESeq2 <- res$taxon[!is.na(res$padj) & res$padj < params$alpha]
+  vol <- res[!is.na(res$pvalue), ]
+  p <- ggplot(vol, aes(log2FoldChange, -log10(pvalue), color = !is.na(padj) & padj < params$alpha)) +
+    geom_point(alpha = 0.7) + labs(title = "DESeq2 DA", color = "FDR hit")
+  print(ttf_ggsave(p, "da_deseq2_volcano"))
+
+  an <- tryCatch({
+    ANCOMBC::ancombc2(
+      data = ps_da, fix_formula = paste(c(group_col, covariate_cols), collapse = " + "),
+      p_adj_method = "holm", prv_cut = 0.1, lib_cut = 0, group = group_col, struc_zero = FALSE, alpha = params$alpha
+    )
+  }, error = function(e) e)
+  if (!inherits(an, "error")) {
+    an_df <- as.data.frame(an$res)
+    ttf_write_tbl(an_df, "da_ancombc2")
+    qcol <- grep("q_", names(an_df), value = TRUE)[1]
+    tcol <- grep("taxon", names(an_df), value = TRUE)[1]
+    if (!is.na(qcol) && !is.na(tcol)) hits$ANCOMBC <- an_df[[tcol]][an_df[[qcol]] < params$alpha]
+  }
+
+  otu_s <- t(ttf_otu_matrix(ps_da, taxa_as_rows = TRUE))
+  mas_dir <- file.path(results_root, "maaslin2")
+  mas <- tryCatch({
+    Maaslin2::Maaslin2(
+      input_data = as.data.frame(t(otu_s)), input_metadata = meta,
+      output = mas_dir, fixed_effects = paste(c(group_col, covariate_cols), collapse = ","),
+      normalization = "TSS", transform = "LOG", standardize = FALSE
+    )
+  }, error = function(e) e)
+  if (!inherits(mas, "error") && file.exists(file.path(mas_dir, "all_results.tsv"))) {
+    mas_df <- ttf_read_table(file.path(mas_dir, "all_results.tsv"))
+    ttf_write_tbl(mas_df, "da_maaslin2")
+    hits$Maaslin2 <- mas_df$feature[mas_df$qval < params$alpha]
+  }
+
+  if (nrow(otu_s) >= 4L && length(unique(meta[[group_col]])) == 2L) {
+    cond <- factor(meta[rownames(otu_s), group_col])
+    x <- ALDEx2::aldex.clr(t(otu_s), cond, mc.samples = 16, denom = "all")
+    tt <- ALDEx2::aldex.ttest(x)
+    ef <- ALDEx2::aldex.effect(x)
+    al <- cbind(tt, ef)
+    al$taxon <- rownames(al)
+    ttf_write_tbl(al, "da_aldex2")
+    hits$ALDEx2 <- al$taxon[al$we.eBH < params$alpha]
+  }
+
+  cob <- tryCatch({
+    corncob::differentialTest(
+      formula = stats::as.formula(paste("~", group_col)),
+      phi.formula = ~1, formula_null = ~1, phi.formula_null = ~1,
+      data = ps_da, test = "Wald", boot = FALSE, fdr_cutoff = params$alpha
+    )
+  }, error = function(e) e)
+  if (!inherits(cob, "error")) {
+    hits$corncob <- names(cob$p_fdr)[cob$p_fdr < params$alpha]
+    ttf_write_tbl(data.frame(taxon = names(cob$p_fdr), padj = unname(cob$p_fdr)), "da_corncob")
+  }
+
+  all_tax <- unique(unlist(hits, use.names = FALSE))
+  overlap <- data.frame(taxon = all_tax, stringsAsFactors = FALSE)
+  for (nm in names(hits)) overlap[[nm]] <- overlap$taxon %in% hits[[nm]]
+  if (nrow(overlap)) overlap$n_methods <- rowSums(overlap[names(hits)])
+  ttf_write_tbl(overlap, "da_consensus_overlap")
+  ttf_save_rds(list(hits = hits, overlap = overlap), "da_consensus")
+  cat("DA hits by method:\n")
+  print(vapply(hits, length, integer(1)))
+}
+```
+
+<!-- SECTION: 07_cooccurrence_network | OPTIONAL: true | CLIENT_OFFERING: Co-occurrence network -->
+
+# Co-occurrence network
+
+Toggled with `params$run_network`. Spearman taxon–taxon graph via `igraph` / `tidygraph` / `ggraph`.
+
+```{r 07_cooccurrence_network}
+# SECTION_ID: 07_cooccurrence_network
+# CLIENT_OFFERING: Co-occurrence network
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: ps; params$run_network; tax_rank
+# OUTPUTS: results/tables/network_edges.tsv; results/figures/cooccurrence_network.*; results/rds/taxon_graph.rds
+if (!isTRUE(params$run_network)) {
+  ttf_note("Co-occurrence network is off (`params$run_network = FALSE`).")
+} else if (is.null(ps)) {
+  ttf_note("Network skipped — no phyloseq object.")
+} else {
+  library(igraph)
+  library(tidygraph)
+  library(ggraph)
+  ps_n <- tryCatch(phyloseq::tax_glom(ps, taxrank = params$tax_rank, NArm = TRUE), error = function(e) ps)
+  rel <- t(ttf_otu_matrix(phyloseq::transform_sample_counts(ps_n, function(x) x / sum(x)), taxa_as_rows = TRUE))
+  keep <- colMeans(rel > 0) >= 0.2
+  rel <- rel[, keep, drop = FALSE]
+  if (ncol(rel) < 5L) {
+    ttf_note("Too few prevalent taxa for a network.")
+  } else {
+    corm <- stats::cor(rel, method = "spearman", use = "pairwise.complete.obs")
+    corm[abs(corm) < 0.4] <- 0
+    diag(corm) <- 0
+    g <- igraph::graph_from_adjacency_matrix(corm, mode = "undirected", weighted = TRUE, diag = FALSE)
+    g <- igraph::delete_edges(g, igraph::E(g)[is.na(igraph::E(g)$weight)])
+    edges <- igraph::as_data_frame(g, "edges")
+    ttf_write_tbl(edges, "network_edges")
+    ttf_save_rds(g, "taxon_graph")
+    tg <- tidygraph::as_tbl_graph(g)
+    p <- ggraph::ggraph(tg, layout = "fr") +
+      ggraph::geom_edge_link(aes(alpha = abs(weight)), colour = "grey50") +
+      ggraph::geom_node_point(size = 3) +
+      ggraph::geom_node_text(aes(label = name), repel = TRUE, size = 2.5) +
+      labs(title = "Taxon co-occurrence (|Spearman| >= 0.4)")
+    print(ttf_ggsave(p, "cooccurrence_network", width = 9, height = 7))
+  }
+}
+```
+
+<!-- SECTION: 08_optional_biomarkers_ml | OPTIONAL: true | CLIENT_OFFERING: Biomarkers and ML -->
+
+# Biomarkers and supervised learning
+
+Toggled with `params$run_ml`. `SIAMCAT` associations, `ranger` + `pROC` / `PRROC`, `tidymodels` workflow, `mixOmics` sPLS-DA. Optional GitHub `vip` / `fastshap` are **not** required.
+
+```{r 08_optional_biomarkers_ml}
+# SECTION_ID: 08_optional_biomarkers_ml
+# CLIENT_OFFERING: Biomarkers and ML
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: ps; meta; group_col; params$run_ml
+# OUTPUTS: results/tables/ml_siamcat_assoc.tsv; results/figures/ml_roc.*; results/rds/ranger_fit.rds
+if (!isTRUE(params$run_ml)) {
+  ttf_note("Biomarkers / ML is off (`params$run_ml = FALSE`).")
+} else if (is.null(ps) || is.null(meta) || !group_col %in% names(meta)) {
+  ttf_note("ML skipped — need phyloseq + grouping column.")
+} else {
+  library(SIAMCAT)
+  library(ranger)
+  library(pROC)
+  library(PRROC)
+  library(tidymodels)
+  library(mixOmics)
+
+  ps_ml <- tryCatch(phyloseq::tax_glom(ps, taxrank = params$tax_rank, NArm = TRUE), error = function(e) ps)
+  x <- t(ttf_otu_matrix(ps_ml, taxa_as_rows = TRUE))
+  x <- x[, colSums(x) > 0, drop = FALSE]
+  y <- factor(meta[rownames(x), group_col])
+  keep <- !is.na(y)
+  x <- x[keep, , drop = FALSE]
+  y <- droplevels(y[keep])
+  if (nrow(x) < 10L || nlevels(y) != 2L) {
+    ttf_note("Need binary labels and n >= 10 for the ML offering.")
+  } else {
+    feat <- t(x)
+    colnames(feat) <- rownames(x)
+    sc <- SIAMCAT::siamcat(feat = feat, meta = meta[rownames(x), , drop = FALSE], label = group_col)
+    sc <- SIAMCAT::check.associations(sc)
+    assoc <- SIAMCAT::associations(sc)
+    ttf_write_tbl(as.data.frame(assoc), "ml_siamcat_assoc")
+
+    rel <- log1p(sweep(x, 1, pmax(rowSums(x), 1), "/") * 1e6)
+    idx <- sample.int(nrow(rel), size = max(5L, floor(0.7 * nrow(rel))))
+    rf <- ranger::ranger(x = rel[idx, , drop = FALSE], y = y[idx], probability = TRUE, num.trees = 500)
+    ttf_save_rds(rf, "ranger_fit")
+    pred <- predict(rf, rel[-idx, , drop = FALSE])$predictions
+    pos <- levels(y)[2]
+    roc <- pROC::roc(y[-idx], pred[, pos], quiet = TRUE)
+    pr <- PRROC::pr.curve(scores.class0 = pred[y[-idx] == pos, pos], scores.class1 = pred[y[-idx] != pos, pos], curve = TRUE)
+    cat("ranger AUC: ", round(as.numeric(pROC::auc(roc)), 3), " | AUPRC: ", round(pr$auc.integral, 3), "\n", sep = "")
+    p_roc <- ggplot(data.frame(fpr = 1 - roc$specificities, tpr = roc$sensitivities), aes(fpr, tpr)) +
+      geom_line() + geom_abline(linetype = 2, colour = "grey50") +
+      labs(title = paste("ranger ROC", pos), x = "FPR", y = "TPR")
+    print(ttf_ggsave(p_roc, "ml_roc"))
+
+    df_ml <- as.data.frame(rel)
+    df_ml$y <- y
+    rec <- recipe(y ~ ., data = df_ml) %>% step_zv(all_predictors())
+    wf <- workflow() %>%
+      add_recipe(rec) %>%
+      add_model(rand_forest(trees = 300) %>% set_engine("ranger") %>% set_mode("classification"))
+    set.seed(1)
+    folds <- vfold_cv(df_ml, v = min(5L, nrow(df_ml)))
+    tuned <- fit_resamples(wf, folds, metrics = metric_set(roc_auc, accuracy))
+    print(collect_metrics(tuned))
+
+    spls <- mixOmics::splsda(rel, y, ncomp = 1, keepX = min(30L, ncol(rel)))
+    print(mixOmics::plotIndiv(spls, legend = TRUE, title = "sPLS-DA"))
+  }
+}
+```
+
+<!-- SECTION: 09_optional_functional | OPTIONAL: true | CLIENT_OFFERING: Functional profiling -->
+
+# Functional profiling
+
+Toggled with `params$run_functional`. PICRUSt2 pathway DA (`ggpicrust2`) and KO ORA (`clusterProfiler` / `enrichplot`) when a KO table is present.
+
+```{r 09_optional_functional}
+# SECTION_ID: 09_optional_functional
+# CLIENT_OFFERING: Functional profiling
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: pred_metagenome_unstrat.tsv (or KO/pathway table); meta; group_col; params$run_functional
+# OUTPUTS: results/tables/pathway_daa.tsv; results/figures/pathway_errorbar.*
+if (!isTRUE(params$run_functional)) {
+  ttf_note("Functional profiling is off (`params$run_functional = FALSE`).")
+} else if (!ttf_has_input_dir() || is.null(meta) || !group_col %in% names(meta)) {
+  ttf_note("Functional profiling skipped — need input_dir, metadata, and `", group_col, "`.")
+} else {
+  library(ggpicrust2)
+  library(clusterProfiler)
+  library(enrichplot)
+  fun_hit <- ttf_find(c(
+    "pred_metagenome_unstrat.tsv", "KO_pred_metagenome.tsv", "pathways.tsv",
+    "picrust2_pathways.tsv", "ko_table.tsv", "ko_table.csv"
+  ))
+  if (!ttf_nz(fun_hit)) {
+    ttf_note("No PICRUSt2 / KO table. Place `pred_metagenome_unstrat.tsv` in `input_dir`.")
+  } else {
+    abundance <- as.data.frame(ttf_read_table(fun_hit))
+    da <- ggpicrust2::pathway_daa(abundance = abundance, metadata = meta, group = group_col, daa_method = "LinDA")
+    ttf_write_tbl(da, "pathway_daa")
+    sig <- da[!is.na(da$p_adjust) & da$p_adjust < params$alpha, ]
+    cat("Significant pathways at FDR ", params$alpha, ": ", nrow(sig), "\n", sep = "")
+    if (nrow(sig)) {
+      p <- ggpicrust2::pathway_errorbar(
+        abundance = abundance, daa_results_df = da, Group = meta[[group_col]],
+        ko_to_kegg = FALSE, p_values_threshold = params$alpha
+      )
+      print(ttf_ggsave(p, "pathway_errorbar", width = 9, height = 7))
+    }
+    # TODO(BSA): if rows are KEGG KO IDs, clusterProfiler::enrichKEGG(sig$feature, organism = "ko")
+    if (nrow(sig) && grepl("^K[0-9]{5}$", as.character(sig[[1]][1]))) {
+      ek <- clusterProfiler::enrichKEGG(gene = unique(as.character(sig[[1]])), organism = "ko", pvalueCutoff = params$alpha)
+      print(head(as.data.frame(ek), 15))
+      if (!is.null(ek) && nrow(as.data.frame(ek))) print(enrichplot::dotplot(ek) + labs(title = "KO enrichKEGG"))
+    }
+  }
+}
+```
+
+<!-- SECTION: 10_optional_clinical_survival | OPTIONAL: true | CLIENT_OFFERING: Clinical and survival associations -->
+
+# Clinical and survival associations
+
+Toggled with `params$run_survival`. Requires `params$time_col` and `params$event_col` in metadata (`survival` / `survminer`).
+
+```{r 10_optional_clinical_survival}
+# SECTION_ID: 10_optional_clinical_survival
+# CLIENT_OFFERING: Clinical and survival associations
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: meta with time_col + event_col; optional alpha table Shannon; params$run_survival
+# OUTPUTS: results/tables/coxph_group.tsv; results/figures/km_group.*
+if (!isTRUE(params$run_survival)) {
+  ttf_note("Clinical / survival is off (`params$run_survival = FALSE`).")
+} else if (is.null(meta) || !all(c(params$time_col, params$event_col) %in% names(meta))) {
+  ttf_note("Survival skipped — metadata needs `", params$time_col, "` and `", params$event_col, "`. TODO(BSA): map OS/PFS columns.")
+} else {
+  library(survival)
+  library(survminer)
+  surv_df <- meta
+  surv_df$time <- as.numeric(surv_df[[params$time_col]])
+  surv_df$event <- as.numeric(surv_df[[params$event_col]])
+  if (group_col %in% names(surv_df)) {
+    fit <- survival::survfit(survival::Surv(time, event) ~ surv_df[[group_col]], data = surv_df)
+    p <- survminer::ggsurvplot(fit, data = surv_df, pval = TRUE, risk.table = TRUE, title = "Kaplan–Meier by group")
+    ggplot2::ggsave(file.path(results_root, "figures", "km_group.png"), p$plot, width = 8, height = 5, dpi = 120)
+    ggplot2::ggsave(file.path(results_root, "figures", "km_group.pdf"), p$plot, width = 8, height = 5)
+    print(p)
+    cox <- survival::coxph(survival::Surv(time, event) ~ surv_df[[group_col]], data = surv_df)
+    ttf_write_tbl(broom::tidy(cox, exponentiate = TRUE), "coxph_group")
+    print(cox)
+  }
+  if (exists("alpha") && is.data.frame(alpha) && "Shannon" %in% names(alpha)) {
+    surv_a <- merge(surv_df, alpha[, c("sample", "Shannon")], by.x = "row.names", by.y = "sample", all.x = TRUE)
+    cox_a <- survival::coxph(survival::Surv(time, event) ~ Shannon, data = surv_a)
+    ttf_write_tbl(broom::tidy(cox_a, exponentiate = TRUE), "coxph_shannon")
+    print(cox_a)
+  }
+}
+```
+
+<!-- SECTION: 11_limitations_methods_session | OPTIONAL: false | CLIENT_OFFERING: Methods, limitations, session -->
+
+# Methods, limitations, and session
+
+## Methods (edit for the client report)
+
+- **Ingest / QC:** phyloseq or count/BIOM tables; library-size floor `params$min_lib_size`; prevalence `params$min_prevalence`; `decontam` when blanks exist; rarefaction curves (`vegan`, `iNEXT`).
+- **Alpha:** Observed, Shannon, Simpson, Chao1, ACE, Pielou; Wilcoxon/Kruskal; `lmer` if `subject` is present.
+- **Beta:** Bray–Curtis, Jaccard, Aitchison CLR, UniFrac; PCoA/NMDS; `adonis2`; `betadisper`; `MMUPHin`/`sva` if `batch` exists.
+- **Composition:** `microViz`, `ComplexHeatmap`, `microbiome::core_members`.
+- **DA consensus:** DESeq2, ANCOMBC2, Maaslin2, ALDEx2, corncob.
+- **Optional:** Spearman networks; SIAMCAT + ranger + tidymodels; PICRUSt2/`ggpicrust2`/`clusterProfiler`; Cox/KM.
+- **TODO(BSA):** name the ASV pipeline, reference DB (SILVA/GTDB/UHGG), and whether counts were rarefied for DA (this template does **not** rarefy for DA).
+
+## Limitations
+
+- Compositional effects: CLR/ANCOM-BC/ALDEx2 can disagree with DESeq2 on the same table — report the overlap, not a single p-value.
+- Mixed models need a true subject identifier; naive group tests ignore pairing.
+- PICRUSt2 infers function from marker genes; shotgun profiles are preferred.
+- ML on small *n* overfits; treat SIAMCAT/ranger as hypothesis-generating.
+- `vip` / `fastshap` are optional GitHub add-ons and are not used here.
+
+```{r 11_limitations_methods_session}
+# SECTION_ID: 11_limitations_methods_session
+# CLIENT_OFFERING: Methods, limitations, session
+# DEPENDS_ON: 00_setup_params
+# SAFE_TO_REMOVE: no
+# INPUTS: /opt/ttf/manifest.json (when rendering inside the GHCR image)
+# OUTPUTS: sessionInfo in HTML; no files
+manifest_path <- "/opt/ttf/manifest.json"
+if (file.exists(manifest_path)) {
+  man <- jsonlite::fromJSON(manifest_path, simplifyVector = TRUE)
+  cat("Image: ", man$image, "\n", sep = "")
+  cat("R: ", man$r_version, " | Bioconductor: ", man$bioconductor_version, "\n", sep = "")
+  cat("Installed packages in manifest: ", length(man$packages), "\n", sep = "")
+} else {
+  ttf_note("No `/opt/ttf/manifest.json` (not running inside a TTF report image).")
+}
+sessionInfo()
+```

@@ -1,0 +1,667 @@
+---
+title: "`r params$project_title`"
+author: "`r params$client_name`"
+date: "`r if (nzchar(params$analysis_date)) params$analysis_date else format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    df_print: paged
+    theme: flatly
+    number_sections: true
+    self_contained: true
+params:
+  project_title: "GWAS downstream analysis"
+  client_name: "Client"
+  analysis_date: ""
+  input_dir: ""
+  metadata_file: "metadata.csv"
+  group_col: "group"
+  contrast: "Case,Control"
+  covariates: ""
+  alpha: 5e-8
+  p_threshold: 5e-8
+  sample_id_col: "sample_id"
+  time_col: "time"
+  event_col: "event"
+  secondary_sumstats_file: ""
+  results_dir: "results"
+  run_finemapping: true
+  run_coloc: true
+  run_mr: true
+  run_prs: true
+  run_survival: true
+---
+
+<!--
+INPUT_OUTPUT_CONTRACT
+domain: gwas
+image: ghcr.io/treetopunder/r-report-gwas:latest
+upstream: PLINK2 | Hail | regenie | SAIGE | METAL | nf-core/raredisease
+sample_id_rule: metadata[[params$sample_id_col]] (else first column) must match PLINK FID/IID or VCF sample names when individual-level data are present.
+input_layout: |
+  <input_dir>/metadata.csv                 optional for sumstats-only projects; required for PRS/survival
+  <input_dir>/sumstats.tsv[.gz]            SNP/rsid, CHR, BP, P, BETA, SE, A1, A2; optional MAF, INFO
+  <input_dir>/*.vcf[.gz]                   optional variant QC (vcfR)
+  <input_dir>/*.bed/.bim/.fam              optional PLINK for PRS (bigsnpr)
+  <input_dir>/ld.rds                       optional LD matrix for susieR (one locus)
+  <input_dir>/secondary_sumstats.tsv       optional GWAS/QTL for coloc + MR
+  <input_dir>/genes.gtf[.gz]               optional local gene track if AnnotationHub is unavailable
+outputs: |
+  report.html
+  results/tables/*.tsv
+  results/figures/*.png
+  results/figures/*.pdf
+  results/rds/*.rds
+-->
+
+## Input & Output Contract
+
+This template is a **superset**. BSA deletes any `SAFE_TO_REMOVE: yes` chunk (or sets `params$run_*` to `false`). Stay inside `r-report-core` + `r-report-gwas`. This image has **no EnsDb** package; regional gene tracks use `locuszoomr` + `AnnotationHub` when the network allows, otherwise `topr`.
+
+| Role | Path / columns |
+| --- | --- |
+| Image | `ghcr.io/treetopunder/r-report-gwas:latest` |
+| Upstream | PLINK2, Hail, regenie/SAIGE, METAL |
+| Sumstats | `SNP`, `CHR`, `BP`, `P` required; `BETA`, `SE`, `A1`, `A2`, `MAF`, `INFO` strongly recommended |
+| VCF / BED | optional `vcfR` QC and `bigsnpr` PRS |
+| Secondary | `params$secondary_sumstats_file` or `secondary_sumstats.tsv` for coloc/MR |
+| Outputs | `report.html`; `results/tables/*.tsv`; `results/figures/*.png`+`.pdf`; `results/rds/*.rds` |
+
+<!-- SECTION: 00_setup_params | OPTIONAL: false | CLIENT_OFFERING: Setup and parameters -->
+
+# Setup and parameters
+
+```{r 00_setup_params}
+# SECTION_ID: 00_setup_params
+# CLIENT_OFFERING: Setup and parameters
+# DEPENDS_ON: none
+# SAFE_TO_REMOVE: no
+# INPUTS: YAML params
+# OUTPUTS: results/{tables,figures,rds}/; helper functions ttf_*; p_cut
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(knitr)
+  library(jsonlite)
+  library(janitor)
+  library(gtsummary)
+  library(data.table)
+  library(fs)
+})
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 8, fig.height = 5, dpi = 120)
+theme_set(theme_bw(base_size = 12))
+set.seed(1)
+
+ttf_nz <- function(x) is.character(x) && length(x) == 1L && !is.na(x) && nzchar(x)
+ttf_has_input_dir <- function() ttf_nz(params$input_dir) && dir.exists(params$input_dir)
+ttf_meta_path <- function() {
+  mf <- params$metadata_file
+  if (!ttf_nz(mf)) return(NA_character_)
+  if (file.exists(mf)) return(mf)
+  if (ttf_has_input_dir()) {
+    cand <- file.path(params$input_dir, mf)
+    if (file.exists(cand)) return(cand)
+  }
+  NA_character_
+}
+ttf_find <- function(names, recursive = TRUE) {
+  if (!ttf_has_input_dir()) return(NA_character_)
+  direct <- file.path(params$input_dir, names)
+  hit <- direct[file.exists(direct)]
+  if (length(hit)) return(hit[[1]])
+  found <- list.files(params$input_dir, pattern = paste0("^(", paste(gsub("\\.", "\\\\.", names), collapse = "|"), ")$"), recursive = recursive, full.names = TRUE, ignore.case = TRUE)
+  if (length(found)) found[[1]] else NA_character_
+}
+ttf_find_pattern <- function(pattern, recursive = TRUE) {
+  if (!ttf_has_input_dir()) return(character())
+  list.files(params$input_dir, pattern = pattern, recursive = recursive, full.names = TRUE)
+}
+ttf_read_table <- function(path) {
+  ext <- tolower(tools::file_ext(sub("\\.gz$", "", path)))
+  if (ext %in% c("xlsx", "xls")) janitor::clean_names(readxl::read_excel(path))
+  else if (ext == "rds") readRDS(path)
+  else if (ext == "parquet") janitor::clean_names(as.data.frame(arrow::read_parquet(path)))
+  else janitor::clean_names(as.data.frame(data.table::fread(path, nThread = 2L)))
+}
+ttf_split_csv <- function(x) {
+  if (!ttf_nz(as.character(x)[1])) return(character())
+  trimws(unlist(strsplit(as.character(x)[1], ",", fixed = TRUE), use.names = FALSE))
+}
+ttf_contrast <- function(x) {
+  x <- as.character(x)[1]
+  if (grepl(",", x, fixed = TRUE)) parts <- ttf_split_csv(x)
+  else if (grepl("\\s+vs\\.?\\s+", x, ignore.case = TRUE)) parts <- trimws(unlist(strsplit(x, "\\s+vs\\.?\\s+", perl = TRUE), use.names = FALSE))
+  else parts <- trimws(unlist(strsplit(x, "-", fixed = TRUE), use.names = FALSE))
+  if (length(parts) != 2L) {
+    warning("Could not parse params$contrast=", x, call. = FALSE)
+    return(c(NA_character_, NA_character_))
+  }
+  parts
+}
+ttf_note <- function(...) knitr::asis_output(paste0("\n\n> ", paste0(..., collapse = ""), "\n\n"))
+ttf_ensure_results <- function() {
+  root <- if (ttf_nz(params$results_dir)) params$results_dir else "results"
+  fs::dir_create(file.path(root, c("tables", "figures", "rds")))
+  root
+}
+ttf_write_tbl <- function(x, name) {
+  path <- file.path(ttf_ensure_results(), "tables", paste0(name, ".tsv"))
+  utils::write.table(as.data.frame(x), path, sep = "\t", quote = FALSE, row.names = FALSE)
+  path
+}
+ttf_ggsave <- function(p, name, width = 8, height = 5) {
+  if (!inherits(p, "ggplot")) return(invisible(p))
+  root <- ttf_ensure_results()
+  ggplot2::ggsave(file.path(root, "figures", paste0(name, ".png")), p, width = width, height = height, dpi = 120)
+  ggplot2::ggsave(file.path(root, "figures", paste0(name, ".pdf")), p, width = width, height = height)
+  p
+}
+ttf_save_rds <- function(x, name) {
+  path <- file.path(ttf_ensure_results(), "rds", paste0(name, ".rds"))
+  saveRDS(x, path)
+  path
+}
+ttf_pick_col <- function(df, candidates) {
+  hit <- intersect(candidates, names(df))
+  if (length(hit)) hit[[1]] else NA_character_
+}
+
+params$analysis_date <- if (ttf_nz(params$analysis_date)) params$analysis_date else format(Sys.Date(), "%Y-%m-%d")
+contrast_levels <- ttf_contrast(params$contrast)
+covariate_cols <- ttf_split_csv(params$covariates)
+group_col <- params$group_col
+p_cut <- if (!is.null(params$p_threshold)) as.numeric(params$p_threshold) else as.numeric(params$alpha)
+results_root <- ttf_ensure_results()
+cat("Project: ", params$project_title, " | P threshold: ", p_cut, "\n", sep = "")
+```
+
+<!-- SECTION: 01_ingest_qc | OPTIONAL: false | CLIENT_OFFERING: Ingest, sumstats/VCF QC -->
+
+# Ingest and QC
+
+Summary statistics (`MungeSumstats` hook), lambda GC, MAF/INFO filters, optional `vcfR` VCF QC (HWE / missingness).
+
+```{r 01_ingest_qc}
+# SECTION_ID: 01_ingest_qc
+# CLIENT_OFFERING: Ingest, sumstats/VCF QC
+# DEPENDS_ON: 00_setup_params
+# SAFE_TO_REMOVE: no
+# INPUTS: sumstats.tsv[.gz]; optional *.vcf; metadata.csv
+# OUTPUTS: gwas; meta; results/tables/sumstats_qc.tsv; results/rds/gwas.rds
+library(MungeSumstats)
+library(vcfR)
+
+gwas <- NULL
+meta <- NULL
+
+if (!ttf_has_input_dir()) {
+  ttf_note("No `params$input_dir`. Expected sumstats.tsv (SNP, CHR, BP, P, BETA, SE).")
+} else {
+  meta_hit <- ttf_meta_path()
+  if (ttf_nz(meta_hit)) {
+    meta <- as.data.frame(ttf_read_table(meta_hit))
+    id_col <- if (params$sample_id_col %in% names(meta)) params$sample_id_col else names(meta)[1]
+    rownames(meta) <- as.character(meta[[id_col]])
+  }
+  ss_hit <- ttf_find(c("sumstats.tsv", "sumstats.csv", "gwas.tsv", "gwas.csv", "sumstats.tsv.gz", "gwas.csv.gz", "formatted_sumstats.tsv"))
+  if (!ttf_nz(ss_hit)) {
+    cand <- ttf_find_pattern("\\.(tsv|csv|txt)(\\.gz)?$")
+    cand <- cand[!grepl("metadata|secondary", basename(cand), ignore.case = TRUE)]
+    if (length(cand)) ss_hit <- cand[[1]]
+  }
+  if (!ttf_nz(ss_hit)) {
+    ttf_note("No summary-statistics file.")
+  } else {
+    raw <- ttf_read_table(ss_hit)
+    rename_map <- c(
+      snp = ttf_pick_col(raw, c("snp", "rsid", "rs_id", "markername", "id", "snpid")),
+      chr = ttf_pick_col(raw, c("chr", "chrom", "chromosome", "chr_id")),
+      bp = ttf_pick_col(raw, c("bp", "pos", "position", "base_pair_location", "bp_hg38")),
+      p = ttf_pick_col(raw, c("p", "pval", "p_value", "pvalue", "p_gc")),
+      beta = ttf_pick_col(raw, c("beta", "effect", "b", "logor")),
+      se = ttf_pick_col(raw, c("se", "standard_error", "stderr")),
+      a1 = ttf_pick_col(raw, c("a1", "effect_allele", "alt", "allele1")),
+      a2 = ttf_pick_col(raw, c("a2", "other_allele", "ref", "allele2")),
+      maf = ttf_pick_col(raw, c("maf", "eaf", "a1freq", "freq")),
+      info = ttf_pick_col(raw, c("info", "r2", "imp_r2"))
+    )
+    gwas <- raw
+    for (nm in names(rename_map)) {
+      if (!is.na(rename_map[[nm]]) && !nm %in% names(gwas)) gwas[[nm]] <- raw[[rename_map[[nm]]]]
+    }
+    gwas$p <- as.numeric(gwas$p)
+    gwas$chr <- as.integer(gsub("^chr", "", as.character(gwas$chr), ignore.case = TRUE))
+    gwas$bp <- as.numeric(gwas$bp)
+    gwas <- gwas[!is.na(gwas$p) & gwas$p > 0 & gwas$p <= 1, ]
+    if ("maf" %in% names(gwas)) gwas <- gwas[is.na(gwas$maf) | gwas$maf >= 0.01, ]
+    if ("info" %in% names(gwas)) gwas <- gwas[is.na(gwas$info) | gwas$info >= 0.8, ]
+    z <- stats::qnorm(gwas$p / 2)
+    lambda <- stats::median(z^2, na.rm = TRUE) / stats::qchisq(0.5, df = 1)
+    qc <- data.frame(n_variants = nrow(gwas), lambda_gc = lambda)
+    ttf_write_tbl(qc, "sumstats_qc")
+    ttf_save_rds(gwas, "gwas")
+    cat("Variants: ", nrow(gwas), " | lambda GC: ", round(lambda, 3), "\n", sep = "")
+    ttf_note("TODO(BSA): MungeSumstats::format_sumstats(path, ref_genome = 'GRCh38') when alleles need lifting / standard headers.")
+  }
+
+  vcf_files <- ttf_find_pattern("\\.vcf(\\.gz)?$")
+  if (length(vcf_files)) {
+    vcf <- vcfR::read.vcfR(vcf_files[[1]], verbose = FALSE)
+    gt <- vcfR::extract.gt(vcf, element = "GT")
+    miss <- rowMeans(is.na(gt) | gt == "./.")
+    ttf_write_tbl(data.frame(n_sites = nrow(vcf), median_missing = stats::median(miss)), "vcf_qc")
+    cat("VCF sites: ", nrow(vcf), " | samples: ", ncol(vcf) - 1L, "\n", sep = "")
+    ttf_note("HWE: TODO(BSA): vcfR::genetic_diff or SNPRelate::snpgdsHWE on a GDS conversion for per-variant HWE p-values.")
+  }
+}
+```
+
+<!-- SECTION: 02_cohort_summary | OPTIONAL: false | CLIENT_OFFERING: Cohort summary -->
+
+# Cohort summary
+
+```{r 02_cohort_summary}
+# SECTION_ID: 02_cohort_summary
+# CLIENT_OFFERING: Cohort summary
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: meta (optional for sumstats-only)
+# OUTPUTS: results/tables/cohort_summary.tsv
+if (is.null(meta) || !nrow(meta)) {
+  ttf_note("No individual-level metadata. TODO(BSA): paste published N, ancestry, and case/control counts.")
+} else if (!group_col %in% names(meta)) {
+  ttf_note("`", group_col, "` is not in metadata. Columns: ", paste(names(meta), collapse = ", "))
+} else {
+  tbl <- gtsummary::tbl_summary(meta, by = all_of(group_col), missing = "ifany") %>% gtsummary::add_overall() %>% gtsummary::add_n()
+  gtsummary::as_tibble(tbl) %>% ttf_write_tbl("cohort_summary")
+  tbl
+}
+```
+
+<!-- SECTION: 03_manhattan_qq_loci | OPTIONAL: false | CLIENT_OFFERING: Manhattan, QQ, and lead loci -->
+
+# Manhattan, QQ, and lead loci
+
+```{r 03_manhattan_qq_loci}
+# SECTION_ID: 03_manhattan_qq_loci
+# CLIENT_OFFERING: Manhattan, QQ, and lead loci
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: gwas with chr, bp, p
+# OUTPUTS: results/tables/lead_loci.tsv; results/figures via qqman/CMplot devices; leads
+library(qqman)
+library(CMplot)
+library(topr)
+
+leads <- NULL
+if (is.null(gwas) || !all(c("chr", "bp", "p") %in% names(gwas))) {
+  ttf_note("Manhattan/QQ skipped — need chr, bp, and p.")
+} else {
+  plot_df <- gwas
+  snp_col <- ttf_pick_col(plot_df, c("snp", "rsid"))
+  if (is.na(snp_col)) plot_df$snp <- paste0("chr", plot_df$chr, ":", plot_df$bp)
+  else plot_df$snp <- plot_df[[snp_col]]
+  plot_df <- data.frame(SNP = plot_df$snp, CHR = plot_df$chr, BP = plot_df$bp, P = plot_df$p)
+  plot_df <- plot_df[is.finite(plot_df$P) & is.finite(plot_df$CHR) & is.finite(plot_df$BP), ]
+  qqman::qq(plot_df$P, main = "QQ")
+  qqman::manhattan(plot_df, genomewideline = -log10(p_cut), suggestiveline = -log10(1e-5), main = "Manhattan")
+  CMplot::CMplot(plot_df[, c("SNP", "CHR", "BP", "P")], plot.type = "m", LOG10 = TRUE, threshold = p_cut, file = "jpg", file.output = FALSE, verbose = FALSE)
+  hits <- plot_df[plot_df$P <= p_cut, ]
+  if (!nrow(hits)) {
+    ttf_note("No variants pass P <= ", p_cut, ".")
+  } else {
+    hits <- hits[order(hits$P), ]
+    leads <- hits[0, ]
+    for (i in seq_len(nrow(hits))) {
+      row <- hits[i, ]
+      if (nrow(leads) && any(leads$CHR == row$CHR & abs(leads$BP - row$BP) < 500000)) next
+      leads <- rbind(leads, row)
+    }
+    ttf_write_tbl(leads, "lead_loci")
+    ttf_save_rds(leads, "lead_loci")
+    cat("Lead loci (500 kb clump): ", nrow(leads), "\n", sep = "")
+    print(leads)
+  }
+}
+```
+
+<!-- SECTION: 04_regional_association | OPTIONAL: false | CLIENT_OFFERING: Regional locus plots -->
+
+# Regional association
+
+`locuszoomr` (EnsDb via `AnnotationHub` when possible) and `topr::regionplot` fallback.
+
+```{r 04_regional_association}
+# SECTION_ID: 04_regional_association
+# CLIENT_OFFERING: Regional locus plots
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: gwas; leads
+# OUTPUTS: results/figures/region_*.png
+if (is.null(leads) || !nrow(leads) || is.null(gwas)) {
+  ttf_note("Regional plots skipped — no lead loci.")
+} else {
+  library(locuszoomr)
+  library(topr)
+  library(AnnotationHub)
+  ens_db <- tryCatch({
+    ah <- AnnotationHub::AnnotationHub()
+    hits <- AnnotationHub::query(ah, c("EnsDb", "Homo sapiens", "GRCh38"))
+    ah[[names(hits)[1]]]
+  }, error = function(e) NULL)
+  loc_df <- gwas
+  names_map <- c(chrom = ttf_pick_col(loc_df, c("chr", "chrom")), pos = ttf_pick_col(loc_df, c("bp", "pos")), p = ttf_pick_col(loc_df, c("p", "pval")), rsid = ttf_pick_col(loc_df, c("snp", "rsid")))
+  n_show <- min(3L, nrow(leads))
+  for (i in seq_len(n_show)) {
+    chr <- leads$CHR[i]
+    bp <- leads$BP[i]
+    region <- paste0(chr, ":", max(1, bp - 250000), "-", bp + 250000)
+    lz <- tryCatch({
+      d <- data.frame(
+        chrom = loc_df[[names_map[["chrom"]]]],
+        pos = loc_df[[names_map[["pos"]]]],
+        p = loc_df[[names_map[["p"]]]],
+        rsid = if (!is.na(names_map[["rsid"]])) loc_df[[names_map[["rsid"]]]] else paste0("chr", loc_df[[names_map[["chrom"]]]], ":", loc_df[[names_map[["pos"]]]])
+      )
+      if (is.null(ens_db)) locuszoomr::locus(data = d, seqname = chr, xrange = c(max(1, bp - 250000), bp + 250000), index_snp = leads$SNP[i])
+      else locuszoomr::locus(data = d, seqname = chr, xrange = c(max(1, bp - 250000), bp + 250000), ens_db = ens_db, index_snp = leads$SNP[i])
+    }, error = function(e) e)
+    if (!inherits(lz, "error")) {
+      grDevices::png(file.path(results_root, "figures", paste0("locuszoom_", i, ".png")), width = 8, height = 6, units = "in", res = 120)
+      locuszoomr::locus_plot(lz)
+      grDevices::dev.off()
+    } else {
+      ttf_note("locuszoomr failed for locus ", i, ": ", conditionMessage(lz))
+    }
+    print(topr::regionplot(gwas, region = region, title = paste("Lead", i, leads$SNP[i])))
+  }
+}
+```
+
+<!-- SECTION: 05_variant_gene_annotation | OPTIONAL: false | CLIENT_OFFERING: Variant and gene annotation -->
+
+# Variant and gene annotation
+
+`VariantAnnotation` + hg38 TxDb, `biomaRt`, optional GTF via `rtracklayer`.
+
+```{r 05_variant_gene_annotation}
+# SECTION_ID: 05_variant_gene_annotation
+# CLIENT_OFFERING: Variant and gene annotation
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: leads; optional genes.gtf
+# OUTPUTS: results/tables/lead_annotation.tsv
+if (is.null(leads) || !nrow(leads)) {
+  ttf_note("Annotation skipped — no lead loci.")
+} else {
+  library(VariantAnnotation)
+  library(TxDb.Hsapiens.UCSC.hg38.knownGene)
+  library(biomaRt)
+  library(rtracklayer)
+  txdb <- TxDb.Hsapiens.UCSC.hg38.knownGene
+  loc_df <- data.frame(seqnames = paste0("chr", leads$CHR), start = leads$BP, end = leads$BP, strand = "*", stringsAsFactors = FALSE)
+  gr <- methods::as(loc_df, "GRanges")
+  loc <- tryCatch(VariantAnnotation::locateVariants(gr, txdb, VariantAnnotation::AllVariants()), error = function(e) e)
+  if (!inherits(loc, "error")) {
+    ttf_write_tbl(as.data.frame(loc), "lead_txdb_location")
+    print(head(as.data.frame(loc), 20))
+  }
+  mart <- tryCatch(biomaRt::useEnsembl(biomart = "ensembl", dataset = "hsapiens_gene_ensembl"), error = function(e) NULL)
+  if (!is.null(mart) && "SNP" %in% names(leads)) {
+    bm <- tryCatch(biomaRt::getBM(attributes = c("refsnp_id", "chr_name", "chrom_start", "ensembl_gene_id", "external_gene_name"), filters = "snp_filter", values = leads$SNP, mart = mart), error = function(e) NULL)
+    if (!is.null(bm)) ttf_write_tbl(bm, "lead_biomart")
+  } else {
+    ttf_note("biomaRt unavailable (no network) or leads lack rsIDs. TODO(BSA): use a local GTF.")
+  }
+  gtf <- ttf_find_pattern("\\.gtf(\\.gz)?$")
+  if (length(gtf)) {
+    gtf_gr <- rtracklayer::import(gtf[[1]])
+    ttf_save_rds(gtf_gr, "gtf")
+    ttf_note("Imported GTF with ", length(gtf_gr), " records for nearest-gene overlap.")
+  }
+}
+```
+
+<!-- SECTION: 06_optional_finemapping | OPTIONAL: true | CLIENT_OFFERING: Statistical fine-mapping -->
+
+# Statistical fine-mapping
+
+Toggled with `params$run_finemapping`. `susieR::susie_rss` needs BETA/SE and an LD matrix.
+
+```{r 06_optional_finemapping}
+# SECTION_ID: 06_optional_finemapping
+# CLIENT_OFFERING: Statistical fine-mapping
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: gwas; leads; ld.rds; params$run_finemapping
+# OUTPUTS: results/rds/susie_fit.rds; results/tables/susie_pip.tsv
+if (!isTRUE(params$run_finemapping)) {
+  ttf_note("Fine-mapping is off (`params$run_finemapping = FALSE`).")
+} else if (is.null(gwas) || is.null(leads) || !nrow(leads)) {
+  ttf_note("Fine-mapping skipped — need sumstats and lead loci.")
+} else {
+  library(susieR)
+  ld_hit <- ttf_find(c("ld.rds", "ld.tsv", "ld_matrix.rds", "R.rds"))
+  if (!ttf_nz(ld_hit) || !all(c("beta", "se") %in% names(gwas))) {
+    ttf_note("Need BETA/SE and an LD matrix. TODO(BSA): bigsnpr::snp_cor on a matched reference panel.")
+  } else {
+    loc <- gwas[gwas$chr == leads$CHR[1] & abs(gwas$bp - leads$BP[1]) < 250000, ]
+    z <- loc$beta / loc$se
+    R <- if (grepl("rds$", ld_hit, ignore.case = TRUE)) readRDS(ld_hit) else as.matrix(ttf_read_table(ld_hit))
+    n_use <- min(nrow(loc), nrow(as.matrix(R)))
+    fit <- susieR::susie_rss(z[seq_len(n_use)], R = as.matrix(R)[seq_len(n_use), seq_len(n_use)], n = nrow(loc))
+    ttf_save_rds(fit, "susie_fit")
+    ttf_write_tbl(data.frame(idx = seq_len(n_use), pip = fit$pip), "susie_pip")
+    print(summary(fit))
+  }
+}
+```
+
+<!-- SECTION: 07_optional_coloc | OPTIONAL: true | CLIENT_OFFERING: Colocalisation -->
+
+# Colocalisation
+
+Toggled with `params$run_coloc`. Requires secondary GWAS/QTL sumstats.
+
+```{r 07_optional_coloc}
+# SECTION_ID: 07_optional_coloc
+# CLIENT_OFFERING: Colocalisation
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: gwas; secondary_sumstats; params$run_coloc
+# OUTPUTS: results/tables/coloc_summary.tsv
+if (!isTRUE(params$run_coloc)) {
+  ttf_note("Coloc is off (`params$run_coloc = FALSE`).")
+} else if (is.null(gwas) || !all(c("beta", "se", "p") %in% names(gwas))) {
+  ttf_note("Coloc skipped — primary table needs beta, se, p.")
+} else {
+  library(coloc)
+  sec_path <- params$secondary_sumstats_file
+  if (ttf_nz(sec_path) && !file.exists(sec_path) && ttf_has_input_dir()) sec_path <- file.path(params$input_dir, sec_path)
+  if (!ttf_nz(sec_path) || !file.exists(sec_path)) {
+    alt <- ttf_find(c("secondary_sumstats.tsv", "qtl_sumstats.tsv", "gwas2.tsv"))
+    sec_path <- if (ttf_nz(alt)) alt else NA_character_
+  }
+  if (!ttf_nz(sec_path)) {
+    ttf_note("No secondary sumstats. Set params$secondary_sumstats_file.")
+  } else {
+    g2 <- ttf_read_table(sec_path)
+    snp1 <- ttf_pick_col(gwas, c("snp", "rsid", "id"))
+    snp2 <- ttf_pick_col(g2, c("snp", "rsid", "id"))
+    b2 <- ttf_pick_col(g2, c("beta", "effect", "b"))
+    s2 <- ttf_pick_col(g2, c("se", "standard_error"))
+    merged <- merge(gwas, g2, by.x = snp1, by.y = snp2, suffixes = c("_1", "_2"))
+    if (!nrow(merged)) {
+      ttf_note("No overlapping SNPs. TODO(BSA): harmonise alleles (A1/A2) before merge.")
+    } else {
+      d1 <- list(beta = merged$beta, varbeta = merged$se^2, snp = merged[[snp1]], type = "quant", N = nrow(merged), sdY = 1)
+      by <- merged[[if (paste0(b2, "_2") %in% names(merged)) paste0(b2, "_2") else b2]]
+      se2 <- merged[[if (paste0(s2, "_2") %in% names(merged)) paste0(s2, "_2") else s2]]
+      d2 <- list(beta = by, varbeta = se2^2, snp = merged[[snp1]], type = "quant", N = nrow(merged), sdY = 1)
+      fit <- coloc::coloc.abf(d1, d2)
+      ttf_write_tbl(as.data.frame(t(fit$summary)), "coloc_summary")
+      print(fit$summary)
+    }
+  }
+}
+```
+
+<!-- SECTION: 08_optional_mr | OPTIONAL: true | CLIENT_OFFERING: Mendelian randomisation -->
+
+# Mendelian randomisation
+
+Toggled with `params$run_mr`. IVW via `MendelianRandomization` on SNPs with P < 1e-5 in the primary trait.
+
+```{r 08_optional_mr}
+# SECTION_ID: 08_optional_mr
+# CLIENT_OFFERING: Mendelian randomisation
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: gwas; secondary_sumstats; params$run_mr
+# OUTPUTS: results/tables/mr_ivw.tsv
+if (!isTRUE(params$run_mr)) {
+  ttf_note("MR is off (`params$run_mr = FALSE`).")
+} else if (is.null(gwas) || !all(c("beta", "se", "p") %in% names(gwas))) {
+  ttf_note("MR skipped — need primary beta/se/p.")
+} else {
+  library(MendelianRandomization)
+  sec_path <- params$secondary_sumstats_file
+  if (ttf_nz(sec_path) && !file.exists(sec_path) && ttf_has_input_dir()) sec_path <- file.path(params$input_dir, sec_path)
+  if (!ttf_nz(sec_path) || !file.exists(sec_path)) {
+    alt <- ttf_find(c("secondary_sumstats.tsv", "qtl_sumstats.tsv", "gwas2.tsv"))
+    sec_path <- if (ttf_nz(alt)) alt else NA_character_
+  }
+  if (!ttf_nz(sec_path)) {
+    ttf_note("No secondary sumstats for MR.")
+  } else {
+    g2 <- ttf_read_table(sec_path)
+    snp1 <- ttf_pick_col(gwas, c("snp", "rsid", "id"))
+    snp2 <- ttf_pick_col(g2, c("snp", "rsid", "id"))
+    b2 <- ttf_pick_col(g2, c("beta", "effect", "b"))
+    s2 <- ttf_pick_col(g2, c("se", "standard_error"))
+    merged <- merge(gwas, g2, by.x = snp1, by.y = snp2, suffixes = c("_1", "_2"))
+    keep <- merged$p < 1e-5
+    if (sum(keep, na.rm = TRUE) < 3L) {
+      ttf_note("Need >= 3 instruments with P < 1e-5 after merge.")
+    } else {
+      by <- merged[[if (paste0(b2, "_2") %in% names(merged)) paste0(b2, "_2") else b2]]
+      se2 <- merged[[if (paste0(s2, "_2") %in% names(merged)) paste0(s2, "_2") else s2]]
+      mr_in <- MendelianRandomization::mr_input(bx = merged$beta[keep], bxse = merged$se[keep], by = by[keep], byse = se2[keep])
+      ivw <- MendelianRandomization::mr_ivw(mr_in)
+      print(ivw)
+      ttf_write_tbl(data.frame(estimate = ivw$Estimate, se = ivw$StdError, p = ivw$Pvalue), "mr_ivw")
+    }
+  }
+}
+```
+
+<!-- SECTION: 09_optional_prs | OPTIONAL: true | CLIENT_OFFERING: Polygenic risk scores -->
+
+# Polygenic risk scores
+
+Toggled with `params$run_prs`. `bigsnpr` / `bigstatsr` on PLINK bed/bim/fam.
+
+```{r 09_optional_prs}
+# SECTION_ID: 09_optional_prs
+# CLIENT_OFFERING: Polygenic risk scores
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: PLINK bed/bim/fam; gwas betas; params$run_prs
+# OUTPUTS: results/tables/prs_scores.tsv; results/rds/bigsnp.rds
+if (!isTRUE(params$run_prs)) {
+  ttf_note("PRS is off (`params$run_prs = FALSE`).")
+} else {
+  library(bigsnpr)
+  library(bigstatsr)
+  bed <- ttf_find_pattern("\\.bed$")
+  if (!length(bed)) {
+    ttf_note("No PLINK .bed. TODO(BSA): write bed/bim/fam or a snp_readBed RDS.")
+  } else {
+    pref <- sub("\\.bed$", "", bed[[1]])
+    rds <- paste0(pref, ".rds")
+    if (!file.exists(rds)) rds <- bigsnpr::snp_readBed(bed[[1]])
+    obj <- bigsnpr::snp_attach(rds)
+    ttf_save_rds(list(n_samples = nrow(obj$fam), n_snps = nrow(obj$map)), "bigsnp_dims")
+    cat("bigsnpr: ", nrow(obj$fam), " samples x ", nrow(obj$map), " SNPs\n", sep = "")
+    ttf_note("TODO(BSA): clump or LDpred2 (bigsnpr::snp_ldpred2_auto) using a matched LD ref, then rowSums(G * beta) into results/tables/prs_scores.tsv.")
+  }
+}
+```
+
+<!-- SECTION: 10_optional_clinical_survival | OPTIONAL: true | CLIENT_OFFERING: Clinical and survival evaluation -->
+
+# Clinical and survival evaluation of PRS / group
+
+Toggled with `params$run_survival`.
+
+```{r 10_optional_clinical_survival}
+# SECTION_ID: 10_optional_clinical_survival
+# CLIENT_OFFERING: Clinical and survival evaluation
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: meta with time_col + event_col; optional PRS column; params$run_survival
+# OUTPUTS: results/tables/coxph_group.tsv; results/figures/km_group.*
+if (!isTRUE(params$run_survival)) {
+  ttf_note("Clinical / survival is off (`params$run_survival = FALSE`).")
+} else if (is.null(meta) || !all(c(params$time_col, params$event_col) %in% names(meta))) {
+  ttf_note("Survival skipped — metadata needs `", params$time_col, "` and `", params$event_col, "`.")
+} else {
+  library(survival)
+  library(survminer)
+  surv_df <- meta
+  surv_df$time <- as.numeric(surv_df[[params$time_col]])
+  surv_df$event <- as.numeric(surv_df[[params$event_col]])
+  if (group_col %in% names(surv_df)) {
+    fit <- survival::survfit(survival::Surv(time, event) ~ surv_df[[group_col]], data = surv_df)
+    p <- survminer::ggsurvplot(fit, data = surv_df, pval = TRUE, risk.table = TRUE, title = "KM by group")
+    ggplot2::ggsave(file.path(results_root, "figures", "km_group.png"), p$plot, width = 8, height = 5, dpi = 120)
+    ggplot2::ggsave(file.path(results_root, "figures", "km_group.pdf"), p$plot, width = 8, height = 5)
+    print(p)
+    cox <- survival::coxph(survival::Surv(time, event) ~ surv_df[[group_col]], data = surv_df)
+    ttf_write_tbl(broom::tidy(cox, exponentiate = TRUE), "coxph_group")
+  }
+  if ("prs" %in% names(surv_df)) {
+    coxp <- survival::coxph(survival::Surv(time, event) ~ prs, data = surv_df)
+    ttf_write_tbl(broom::tidy(coxp, exponentiate = TRUE), "coxph_prs")
+  }
+}
+```
+
+<!-- SECTION: 11_limitations_methods_session | OPTIONAL: false | CLIENT_OFFERING: Methods, limitations, session -->
+
+# Methods, limitations, and session
+
+## Methods (edit for the client report)
+
+- **QC:** column standardisation, MAF/INFO filters, lambda GC; optional vcfR.
+- **Loci:** qqman/CMplot/topr; 500 kb distance clumping at `params$p_threshold`.
+- **Regional:** locuszoomr (+ AnnotationHub EnsDb) and topr.
+- **Annotation:** VariantAnnotation + TxDb hg38, biomaRt, optional GTF.
+- **Optional:** susieR, coloc, IVW MR, bigsnpr PRS, Cox/KM.
+- **TODO(BSA):** genome build, ancestry, N effective, GC correction.
+
+## Limitations
+
+- Distance clumping is not LD clumping; fine-mapping without matched LD is invalid.
+- Coloc/MR require allele-harmonised secondary traits.
+- No EnsDb is preinstalled; gene tracks need AnnotationHub or a GTF.
+- GENESIS mixed models are in the image but not run unless genotypes + kinship are provided.
+
+```{r 11_limitations_methods_session}
+# SECTION_ID: 11_limitations_methods_session
+# CLIENT_OFFERING: Methods, limitations, session
+# DEPENDS_ON: 00_setup_params
+# SAFE_TO_REMOVE: no
+# INPUTS: /opt/ttf/manifest.json
+# OUTPUTS: sessionInfo in HTML
+manifest_path <- "/opt/ttf/manifest.json"
+if (file.exists(manifest_path)) {
+  man <- jsonlite::fromJSON(manifest_path, simplifyVector = TRUE)
+  cat("Image: ", man$image, "\nR: ", man$r_version, " | Bioconductor: ", man$bioconductor_version, "\n", sep = "")
+  cat("Installed packages in manifest: ", length(man$packages), "\n", sep = "")
+} else {
+  ttf_note("No `/opt/ttf/manifest.json` (not running inside a TTF report image).")
+}
+sessionInfo()
+```

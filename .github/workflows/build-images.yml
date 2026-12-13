@@ -64,6 +64,9 @@ jobs:
       - name: Validate packages, secrets, and file shape
         run: python3 scripts/validate.py
 
+      - name: Validate report templates
+        run: python3 scripts/validate_templates.py
+
       - name: Shell syntax
         run: bash -n scripts/validate.sh
 

@@ -133,15 +133,21 @@ git push origin v0.1.0
 images/core/Dockerfile          # rocker/r-ver:4.4.3 + Quarto + TinyTeX + core pkgs
 images/<domain>/Dockerfile      # FROM ${CORE_IMAGE}
 images/<name>/packages.txt
+templates/<domain>/report.Rmd   # parameterized downstream analysis (copy into client code/)
+templates/catalog.json          # machine-readable template index + I/O contracts
 scripts/install_packages.R
 scripts/smoke_test.R
 scripts/validate.py             # packages.txt lint, core overlap, secret/URI scan
+scripts/validate_templates.py   # catalog, chunk labels, package allow-list, depends_on graph
 .github/workflows/build-images.yml
 ```
+
+DMA/BSA report templates (one self-contained `.Rmd` per domain) live under `templates/`. See [`templates/README.md`](templates/README.md).
 
 Local checks (no Docker required for the Python/YAML path):
 
 ```bash
 python3 scripts/validate.py
+python3 scripts/validate_templates.py
 bash scripts/validate.sh
 ```

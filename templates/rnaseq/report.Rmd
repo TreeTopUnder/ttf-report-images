@@ -1,0 +1,719 @@
+---
+title: "`r params$project_title`"
+author: "`r params$client_name`"
+date: "`r if (nzchar(params$analysis_date)) params$analysis_date else format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    df_print: paged
+    theme: flatly
+    number_sections: true
+    self_contained: true
+params:
+  project_title: "RNA-Seq downstream analysis"
+  client_name: "Client"
+  analysis_date: ""
+  input_dir: ""
+  metadata_file: "metadata.csv"
+  group_col: "group"
+  contrast: "Treatment,Control"
+  covariates: ""
+  alpha: 0.05
+  lfc_threshold: 1
+  organism: "hs"
+  sample_id_col: "sample_id"
+  batch_col: "batch"
+  time_col: "time"
+  event_col: "event"
+  results_dir: "results"
+  run_pathway_activity: true
+  run_coexpression: true
+  run_splicing: true
+  run_survival: true
+---
+
+<!--
+INPUT_OUTPUT_CONTRACT
+domain: rnaseq
+image: ghcr.io/treetopunder/r-report-rnaseq:latest
+upstream: nf-core/rnaseq | STAR+featureCounts | Salmon | RSEM | kallisto
+sample_id_rule: metadata[[params$sample_id_col]] (else first column) must match count-matrix column names / Salmon directory names (case-sensitive).
+input_layout: |
+  <input_dir>/metadata.csv                 sample_id, group; optional batch, time, event, covariates
+  <input_dir>/dds.rds                      serialised DESeqDataSet OR
+  <input_dir>/counts.csv                   gene_id + one integer column per sample OR
+  <input_dir>/*/quant.sf                   Salmon files + tx2gene.csv (transcript, gene)
+  <input_dir>/tx2gene.csv                  required for tximport/tximeta
+  <input_dir>/dexseq_counts.tsv            optional exon counts (DEXSeq)
+  <input_dir>/isoform_counts.csv           optional transcript counts (DRIMSeq / IsoformSwitchAnalyzeR)
+  <input_dir>/tf_network.tsv               optional decoupleR prior (source, target, mor)
+outputs: |
+  report.html
+  results/tables/*.tsv
+  results/figures/*.png
+  results/figures/*.pdf
+  results/rds/*.rds
+-->
+
+## Input & Output Contract
+
+This template is a **superset**. BSA deletes any `SAFE_TO_REMOVE: yes` chunk (or sets its `params$run_*` toggle to `false`). Packages must stay within `r-report-core` + `r-report-rnaseq`.
+
+| Role | Path / columns |
+| --- | --- |
+| Image | `ghcr.io/treetopunder/r-report-rnaseq:latest` |
+| Upstream | nf-core/rnaseq (`star_salmon/salmon.merged.gene_counts.tsv` or per-sample `quant.sf`), STAR+featureCounts, RSEM |
+| Metadata | `sample_id`, `params$group_col`; optional `batch`, `time`, `event` |
+| Counts | `dds.rds` **or** `counts.csv` **or** Salmon `quant.sf` + `tx2gene.csv` |
+| IDs | Sample IDs must **exactly** match count columns / Salmon folder names |
+| Organism | `params$organism` = `hs` or `mm` (`org.Hs.eg.db` / `org.Mm.eg.db` only) |
+| Outputs | `report.html`; `results/tables/*.tsv`; `results/figures/*.png`+`.pdf`; `results/rds/*.rds` |
+
+<!-- SECTION: 00_setup_params | OPTIONAL: false | CLIENT_OFFERING: Setup and parameters -->
+
+# Setup and parameters
+
+```{r 00_setup_params}
+# SECTION_ID: 00_setup_params
+# CLIENT_OFFERING: Setup and parameters
+# DEPENDS_ON: none
+# SAFE_TO_REMOVE: no
+# INPUTS: YAML params
+# OUTPUTS: results/{tables,figures,rds}/; helper functions ttf_*; contrast_levels; covariate_cols
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(knitr)
+  library(jsonlite)
+  library(janitor)
+  library(gtsummary)
+  library(fs)
+})
+
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE,
+  fig.width = 8, fig.height = 5, dpi = 120
+)
+theme_set(theme_bw(base_size = 12))
+set.seed(1)
+
+ttf_nz <- function(x) {
+  is.character(x) && length(x) == 1L && !is.na(x) && nzchar(x)
+}
+ttf_has_input_dir <- function() {
+  ttf_nz(params$input_dir) && dir.exists(params$input_dir)
+}
+ttf_meta_path <- function() {
+  mf <- params$metadata_file
+  if (!ttf_nz(mf)) return(NA_character_)
+  if (file.exists(mf)) return(mf)
+  if (ttf_has_input_dir()) {
+    cand <- file.path(params$input_dir, mf)
+    if (file.exists(cand)) return(cand)
+  }
+  NA_character_
+}
+ttf_find <- function(names, recursive = TRUE) {
+  if (!ttf_has_input_dir()) return(NA_character_)
+  direct <- file.path(params$input_dir, names)
+  hit <- direct[file.exists(direct)]
+  if (length(hit)) return(hit[[1]])
+  found <- list.files(
+    params$input_dir,
+    pattern = paste0("^(", paste(gsub("\\.", "\\\\.", names), collapse = "|"), ")$"),
+    recursive = recursive, full.names = TRUE, ignore.case = TRUE
+  )
+  if (length(found)) found[[1]] else NA_character_
+}
+ttf_find_pattern <- function(pattern, recursive = TRUE) {
+  if (!ttf_has_input_dir()) return(character())
+  list.files(params$input_dir, pattern = pattern, recursive = recursive, full.names = TRUE)
+}
+ttf_read_table <- function(path) {
+  ext <- tolower(tools::file_ext(sub("\\.gz$", "", path)))
+  if (ext %in% c("xlsx", "xls")) janitor::clean_names(readxl::read_excel(path))
+  else if (ext == "rds") readRDS(path)
+  else if (ext == "parquet") janitor::clean_names(as.data.frame(arrow::read_parquet(path)))
+  else if (ext %in% c("tsv", "txt")) janitor::clean_names(read_tsv(path, show_col_types = FALSE))
+  else janitor::clean_names(read_csv(path, show_col_types = FALSE))
+}
+ttf_split_csv <- function(x) {
+  if (!ttf_nz(as.character(x)[1])) return(character())
+  trimws(unlist(strsplit(as.character(x)[1], ",", fixed = TRUE), use.names = FALSE))
+}
+ttf_contrast <- function(x) {
+  x <- as.character(x)[1]
+  if (grepl(",", x, fixed = TRUE)) parts <- ttf_split_csv(x)
+  else if (grepl("\\s+vs\\.?\\s+", x, ignore.case = TRUE)) parts <- trimws(unlist(strsplit(x, "\\s+vs\\.?\\s+", perl = TRUE), use.names = FALSE))
+  else parts <- trimws(unlist(strsplit(x, "-", fixed = TRUE), use.names = FALSE))
+  if (length(parts) != 2L) {
+    warning("Could not parse params$contrast=", x, call. = FALSE)
+    return(c(NA_character_, NA_character_))
+  }
+  parts
+}
+ttf_note <- function(...) knitr::asis_output(paste0("\n\n> ", paste0(..., collapse = ""), "\n\n"))
+ttf_ensure_results <- function() {
+  root <- if (ttf_nz(params$results_dir)) params$results_dir else "results"
+  fs::dir_create(file.path(root, c("tables", "figures", "rds")))
+  root
+}
+ttf_write_tbl <- function(x, name) {
+  path <- file.path(ttf_ensure_results(), "tables", paste0(name, ".tsv"))
+  utils::write.table(as.data.frame(x), path, sep = "\t", quote = FALSE, row.names = FALSE)
+  path
+}
+ttf_ggsave <- function(p, name, width = 8, height = 5) {
+  if (!inherits(p, "ggplot")) return(invisible(p))
+  root <- ttf_ensure_results()
+  ggplot2::ggsave(file.path(root, "figures", paste0(name, ".png")), p, width = width, height = height, dpi = 120)
+  ggplot2::ggsave(file.path(root, "figures", paste0(name, ".pdf")), p, width = width, height = height)
+  p
+}
+ttf_save_rds <- function(x, name) {
+  path <- file.path(ttf_ensure_results(), "rds", paste0(name, ".rds"))
+  saveRDS(x, path)
+  path
+}
+ttf_orgdb <- function() {
+  org <- tolower(params$organism)
+  if (org %in% c("hs", "human", "homo sapiens", "hsapiens")) {
+    library(org.Hs.eg.db)
+    list(orgdb = org.Hs.eg.db, species = "Homo sapiens", kegg = "hsa", reactome = "human")
+  } else if (org %in% c("mm", "mouse", "mus musculus", "mmusculus")) {
+    library(org.Mm.eg.db)
+    list(orgdb = org.Mm.eg.db, species = "Mus musculus", kegg = "mmu", reactome = "mouse")
+  } else {
+    stop("Unsupported params$organism=", params$organism, " — use hs or mm")
+  }
+}
+
+params$analysis_date <- if (ttf_nz(params$analysis_date)) params$analysis_date else format(Sys.Date(), "%Y-%m-%d")
+contrast_levels <- ttf_contrast(params$contrast)
+covariate_cols <- ttf_split_csv(params$covariates)
+group_col <- params$group_col
+results_root <- ttf_ensure_results()
+cat("Project: ", params$project_title, " | organism: ", params$organism, "\n", sep = "")
+cat("input_dir: ", if (ttf_has_input_dir()) params$input_dir else "(not set)", "\n", sep = "")
+cat("contrast: ", paste(contrast_levels, collapse = " vs "), " | alpha: ", params$alpha, "\n", sep = "")
+```
+
+<!-- SECTION: 01_ingest_qc | OPTIONAL: false | CLIENT_OFFERING: Ingest, gene filter, library QC -->
+
+# Ingest and QC
+
+`tximport` / `tximeta`, gene-level count matrices, or a serialised `DESeqDataSet`. Library-size and low-count filters; optional gene-biotype table.
+
+```{r 01_ingest_qc}
+# SECTION_ID: 01_ingest_qc
+# CLIENT_OFFERING: Ingest, gene filter, library QC
+# DEPENDS_ON: 00_setup_params
+# SAFE_TO_REMOVE: no
+# INPUTS: dds.rds | counts.csv | quant.sf+tx2gene.csv | se.rds; metadata.csv
+# OUTPUTS: dds; meta; results/rds/dds_filtered.rds; results/tables/library_sizes.tsv; results/figures/library_sizes.*
+library(DESeq2)
+library(SummarizedExperiment)
+library(tximport)
+library(tximeta)
+
+dds <- NULL
+meta <- NULL
+
+if (!ttf_has_input_dir()) {
+  ttf_note("No `params$input_dir`. Expected dds.rds, counts.csv, or Salmon quant.sf + tx2gene.csv.")
+} else {
+  meta_hit <- ttf_meta_path()
+  if (ttf_nz(meta_hit)) {
+    meta <- as.data.frame(ttf_read_table(meta_hit))
+    id_col <- if (params$sample_id_col %in% names(meta)) params$sample_id_col else names(meta)[1]
+    rownames(meta) <- as.character(meta[[id_col]])
+  }
+  dds_hit <- ttf_find(c("dds.rds", "deseq2.rds", "dds_raw.rds"))
+  se_hit <- ttf_find(c("se.rds", "summarizedexperiment.rds"))
+  count_hit <- ttf_find(c("counts.csv", "counts.tsv", "count_matrix.csv", "raw_counts.csv", "salmon.merged.gene_counts.tsv"))
+  salmon <- ttf_find_pattern("quant\\.sf$")
+  tx2gene_hit <- ttf_find(c("tx2gene.csv", "tx2gene.tsv"))
+
+  design_f <- stats::as.formula(paste("~", paste(c(covariate_cols, group_col), collapse = " + ")))
+  if (ttf_nz(dds_hit)) {
+    dds <- readRDS(dds_hit)
+  } else if (ttf_nz(se_hit)) {
+    dds <- DESeq2::DESeqDataSet(readRDS(se_hit), design = design_f)
+  } else if (length(salmon) && ttf_nz(tx2gene_hit)) {
+    tx2gene <- as.data.frame(ttf_read_table(tx2gene_hit))
+    names(tx2gene)[1:2] <- c("TXNAME", "GENEID")
+    names(salmon) <- basename(dirname(salmon))
+    txi <- tryCatch(
+      tximeta::tximeta(data.frame(files = salmon, names = names(salmon))),
+      error = function(e) tximport::tximport(salmon, type = "salmon", tx2gene = tx2gene[, 1:2])
+    )
+    if (is.null(meta)) meta <- data.frame(sample = names(salmon), row.names = names(salmon))
+    if (inherits(txi, "SummarizedExperiment")) {
+      dds <- DESeq2::DESeqDataSet(txi, design = design_f)
+    } else {
+      dds <- DESeq2::DESeqDataSetFromTximport(txi, colData = meta[names(salmon), , drop = FALSE], design = design_f)
+    }
+  } else if (ttf_nz(count_hit)) {
+    counts <- as.data.frame(ttf_read_table(count_hit))
+    mat <- as.matrix(counts[-1])
+    rownames(mat) <- as.character(counts[[1]])
+    storage.mode(mat) <- "integer"
+    if (is.null(meta)) meta <- data.frame(sample = colnames(mat), row.names = colnames(mat))
+    common <- intersect(colnames(mat), rownames(meta))
+    dds <- DESeq2::DESeqDataSetFromMatrix(mat[, common, drop = FALSE], meta[common, , drop = FALSE], design_f)
+  } else {
+    ttf_note("No DESeq2 object, count matrix, or Salmon + tx2gene found.")
+  }
+
+  if (!is.null(dds)) {
+    keep <- rowSums(DESeq2::counts(dds)) >= 10
+    dds <- dds[keep, ]
+    lib <- colSums(DESeq2::counts(dds))
+    ttf_write_tbl(data.frame(sample = names(lib), library_size = as.numeric(lib)), "library_sizes")
+    p <- ggplot(data.frame(sample = names(lib), library_size = as.numeric(lib)), aes(sample, library_size)) +
+      geom_col(fill = "grey50") +
+      theme(axis.text.x = element_text(angle = 90, hjust = 1, size = 6)) +
+      labs(title = "Library sizes", y = "Counts", x = NULL)
+    print(ttf_ggsave(p, "library_sizes", width = 9, height = 4))
+    bio_hit <- ttf_find(c("gene_biotypes.tsv", "biotypes.csv"))
+    if (ttf_nz(bio_hit)) {
+      bt <- ttf_read_table(bio_hit)
+      ttf_note("Biotype table found (`", basename(bio_hit), "`). TODO(BSA): join on gene_id and plot counts by biotype.")
+      ttf_write_tbl(bt, "gene_biotypes")
+    }
+    ttf_save_rds(dds, "dds_filtered")
+    meta <- as.data.frame(SummarizedExperiment::colData(dds))
+    cat("Genes: ", nrow(dds), " | samples: ", ncol(dds), "\n", sep = "")
+  }
+}
+```
+
+<!-- SECTION: 02_cohort_summary | OPTIONAL: false | CLIENT_OFFERING: Cohort summary -->
+
+# Cohort summary
+
+```{r 02_cohort_summary}
+# SECTION_ID: 02_cohort_summary
+# CLIENT_OFFERING: Cohort summary
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: meta; group_col
+# OUTPUTS: results/tables/cohort_summary.tsv
+if (is.null(meta) || !nrow(meta)) {
+  ttf_note("No sample metadata loaded.")
+} else if (!group_col %in% names(meta)) {
+  ttf_note("`", group_col, "` is not in metadata. Columns: ", paste(names(meta), collapse = ", "))
+} else {
+  tbl <- gtsummary::tbl_summary(meta, by = all_of(group_col), missing = "ifany") %>%
+    gtsummary::add_overall() %>%
+    gtsummary::add_n()
+  if (length(unique(meta[[group_col]])) == 2L) tbl <- gtsummary::add_p(tbl)
+  gtsummary::as_tibble(tbl) %>% ttf_write_tbl("cohort_summary")
+  tbl
+}
+```
+
+<!-- SECTION: 03_eda_pca_batch | OPTIONAL: false | CLIENT_OFFERING: EDA, PCA, correlation, batch -->
+
+# EDA, PCA, sample correlation, and batch
+
+VST PCA (`PCAtools`), sample–sample correlation heatmap, variance partition (`variancePartition`), SVA / RUVs / Harmony when `batch` exists.
+
+```{r 03_eda_pca_batch}
+# SECTION_ID: 03_eda_pca_batch
+# CLIENT_OFFERING: EDA, PCA, correlation, batch
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: dds; optional batch_col
+# OUTPUTS: results/figures/pca_biplot.*; results/figures/sample_correlation.*; results/tables/variance_partition.tsv; results/rds/vst.rds
+library(PCAtools)
+library(sva)
+library(RUVSeq)
+library(variancePartition)
+library(harmony)
+library(pheatmap)
+
+if (is.null(dds)) {
+  ttf_note("PCA skipped — no DESeq2 dataset.")
+} else {
+  vst <- DESeq2::vst(dds, blind = TRUE)
+  ttf_save_rds(vst, "vst")
+  mat <- SummarizedExperiment::assay(vst)
+  anno <- as.data.frame(SummarizedExperiment::colData(dds))
+  pca <- PCAtools::pca(mat, metadata = anno, removeVar = 0.1)
+  print(PCAtools::screeplot(pca, components = PCAtools::getComponents(pca, 1:10)))
+  if (group_col %in% names(anno)) print(PCAtools::biplot(pca, colby = group_col, legendPosition = "right"))
+  cor_m <- stats::cor(mat, method = "pearson")
+  grDevices::png(file.path(results_root, "figures", "sample_correlation.png"), width = 8, height = 7, units = "in", res = 120)
+  pheatmap::pheatmap(cor_m, annotation_col = anno[, intersect(c(group_col, params$batch_col), names(anno)), drop = FALSE], main = "Sample correlation (VST)")
+  grDevices::dev.off()
+
+  form <- stats::as.formula(paste("~", paste(intersect(c(group_col, params$batch_col, covariate_cols), names(anno)), collapse = " + ")))
+  vp <- tryCatch(variancePartition::fitExtractVarPartModel(mat[seq_len(min(2000L, nrow(mat))), ], form, anno), error = function(e) e)
+  if (!inherits(vp, "error")) {
+    print(variancePartition::plotVarPart(vp))
+    ttf_write_tbl(as.data.frame(vp), "variance_partition")
+  }
+
+  batch <- params$batch_col
+  if (batch %in% names(anno) && length(unique(anno[[batch]])) > 1L && group_col %in% names(anno)) {
+    mod <- stats::model.matrix(stats::as.formula(paste("~", group_col)), data = anno)
+    mod0 <- stats::model.matrix(~1, data = anno)
+    n_sv <- sva::num.sv(as.matrix(mat), mod)
+    cat("Estimated SVs: ", n_sv, "\n", sep = "")
+    if (n_sv >= 1L) {
+      sv <- sva::svaseq(as.matrix(DESeq2::counts(dds)), mod, mod0, n.sv = min(n_sv, 3L))
+      for (i in seq_len(ncol(sv$sv))) dds[[paste0("SV", i)]] <- sv$sv[, i]
+      ttf_save_rds(sv, "sva")
+    }
+    ttf_note("RUVSeq::RUVs / RUVr are installed. TODO(BSA): pass a replicate matrix scIdx if technical replicates exist.")
+    pca_h <- stats::prcomp(t(mat), scale. = TRUE)
+    harm <- harmony::RunHarmony(pca_h$x, anno, batch)
+    ttf_save_rds(harm, "harmony_embeddings")
+  } else {
+    ttf_note("No `", batch, "` column — skipped SVA / Harmony. Add it or list known covariates in `params$covariates`.")
+  }
+}
+```
+
+<!-- SECTION: 04_differential_expression | OPTIONAL: false | CLIENT_OFFERING: Differential expression -->
+
+# Differential expression
+
+Primary `DESeq2` Wald test with `apeglm` (and `ashr` sensitivity), `IHW` weighting, `edgeR` / `limma-voom` sensitivity, volcano / MA / heatmap. Multi-contrast if `group` has >2 levels.
+
+```{r 04_differential_expression}
+# SECTION_ID: 04_differential_expression
+# CLIENT_OFFERING: Differential expression
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: dds; group_col; contrast; lfc_threshold; alpha
+# OUTPUTS: results/tables/de_deseq2.tsv; results/tables/de_edger.tsv; results/tables/de_limma_voom.tsv; results/figures/volcano_deseq2.*; results/rds/res_df.rds
+library(apeglm)
+library(ashr)
+library(IHW)
+library(EnhancedVolcano)
+library(edgeR)
+library(limma)
+library(pheatmap)
+
+if (is.null(dds) || !group_col %in% names(SummarizedExperiment::colData(dds))) {
+  ttf_note("DE skipped — need DESeq2 dataset with `", group_col, "`.")
+  res_df <- NULL
+} else {
+  if (all(!is.na(contrast_levels)) && all(contrast_levels %in% as.character(dds[[group_col]]))) {
+    dds[[group_col]] <- factor(dds[[group_col]], levels = c(contrast_levels[[2]], contrast_levels[[1]]))
+  } else {
+    dds[[group_col]] <- factor(dds[[group_col]])
+  }
+  dds <- DESeq2::DESeq(dds)
+  coef_name <- DESeq2::resultsNames(dds)
+  coef_name <- coef_name[length(coef_name)]
+  res <- DESeq2::lfcShrink(dds, coef = coef_name, type = "apeglm")
+  res_ash <- tryCatch(DESeq2::lfcShrink(dds, coef = coef_name, type = "ashr"), error = function(e) NULL)
+  res_df <- as.data.frame(res)
+  res_df$gene <- rownames(res_df)
+  if (!is.null(res_ash)) res_df$log2FoldChange_ashr <- as.data.frame(res_ash)$log2FoldChange
+  ih <- tryCatch(IHW::ihw(pvalue ~ baseMean, data = res_df, alpha = params$alpha), error = function(e) NULL)
+  if (!is.null(ih)) res_df$padj_ihw <- IHW::adj_pvalues(ih)
+  res_df <- res_df[order(res_df$padj, na.last = TRUE), ]
+  ttf_write_tbl(res_df, "de_deseq2")
+  ttf_save_rds(res_df, "res_df")
+  n_sig <- sum(res_df$padj < params$alpha & abs(res_df$log2FoldChange) >= params$lfc_threshold, na.rm = TRUE)
+  cat("DESeq2 DE genes: ", n_sig, "\n", sep = "")
+  print(EnhancedVolcano::EnhancedVolcano(res_df, lab = res_df$gene, x = "log2FoldChange", y = "pvalue", pCutoff = params$alpha, FCcutoff = params$lfc_threshold, title = coef_name))
+  DESeq2::plotMA(res, alpha = params$alpha)
+  sig <- res_df$gene[!is.na(res_df$padj) & res_df$padj < params$alpha & abs(res_df$log2FoldChange) >= params$lfc_threshold]
+  if (length(sig) >= 2L && exists("vst")) {
+    mat <- SummarizedExperiment::assay(vst)[intersect(sig, rownames(SummarizedExperiment::assay(vst))), , drop = FALSE]
+    if (nrow(mat) >= 2L) {
+      grDevices::png(file.path(results_root, "figures", "de_heatmap.png"), width = 8, height = 8, units = "in", res = 120)
+      pheatmap::pheatmap(mat, scale = "row", show_rownames = nrow(mat) <= 40, main = "DE genes (VST)")
+      grDevices::dev.off()
+    }
+  }
+
+  y <- edgeR::DGEList(counts = DESeq2::counts(dds), group = dds[[group_col]])
+  y <- edgeR::calcNormFactors(y)
+  y <- edgeR::estimateDisp(y)
+  et <- edgeR::exactTest(y)
+  tt <- edgeR::topTags(et, n = nrow(y))$table
+  tt$gene <- rownames(tt)
+  ttf_write_tbl(tt, "de_edger")
+  v <- limma::voom(y, stats::model.matrix(~ dds[[group_col]]))
+  fit <- limma::eBayes(limma::lmFit(v))
+  lim <- limma::topTable(fit, coef = ncol(stats::model.matrix(~ dds[[group_col]])), n = Inf)
+  lim$gene <- rownames(lim)
+  ttf_write_tbl(lim, "de_limma_voom")
+  cat("edgeR FDR hits: ", sum(tt$FDR < params$alpha, na.rm = TRUE), " | voom FDR hits: ", sum(lim$adj.P.Val < params$alpha, na.rm = TRUE), "\n", sep = "")
+  if (nlevels(dds[[group_col]]) > 2L) {
+    ttf_note("Multi-level group: TODO(BSA): DESeq2::results(dds, contrast = c('", group_col, "', levelA, levelB)) for each pairwise contrast.")
+  }
+}
+```
+
+<!-- SECTION: 05_functional_enrichment | OPTIONAL: false | CLIENT_OFFERING: Functional enrichment -->
+
+# Functional enrichment
+
+ORA (`clusterProfiler` GO + `ReactomePA`) and GSEA (`fgsea` + `msigdbr` Hallmarks). `enrichplot` figures.
+
+```{r 05_functional_enrichment}
+# SECTION_ID: 05_functional_enrichment
+# CLIENT_OFFERING: Functional enrichment
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: res_df from 04_differential_expression (NULL-safe if that chunk was kept); orgdb
+# OUTPUTS: results/tables/enrich_go.tsv; results/tables/enrich_reactome.tsv; results/tables/fgsea_hallmark.tsv; results/figures/enrich_go_dotplot.*
+if (!exists("res_df") || is.null(res_df)) {
+  ttf_note("Enrichment skipped — no DE table in memory. Keep chunk 04 or read results/rds/res_df.rds.")
+  if (file.exists(file.path(results_root, "rds", "res_df.rds"))) res_df <- readRDS(file.path(results_root, "rds", "res_df.rds"))
+}
+if (!exists("res_df") || is.null(res_df)) {
+  ttf_note("Still no DE results.")
+} else {
+  library(clusterProfiler)
+  library(enrichplot)
+  library(fgsea)
+  library(msigdbr)
+  library(ReactomePA)
+  library(AnnotationDbi)
+  org <- ttf_orgdb()
+  sig <- res_df[!is.na(res_df$padj) & res_df$padj < params$alpha & abs(res_df$log2FoldChange) >= params$lfc_threshold, ]
+  gene_ids <- unique(sig$gene)
+  entrez <- tryCatch(
+    AnnotationDbi::mapIds(org$orgdb, keys = gene_ids, column = "ENTREZID", keytype = "SYMBOL", multiVals = "first"),
+    error = function(e) AnnotationDbi::mapIds(org$orgdb, keys = gene_ids, column = "ENTREZID", keytype = "ENSEMBL", multiVals = "first")
+  )
+  entrez <- unname(entrez[!is.na(entrez)])
+  if (!length(entrez)) {
+    ttf_note("Could not map DE genes to Entrez. TODO(BSA): set keytype (SYMBOL vs ENSEMBL vs ENTREZID).")
+  } else {
+    ego <- clusterProfiler::enrichGO(gene = entrez, OrgDb = org$orgdb, ont = "BP", pvalueCutoff = params$alpha, readable = TRUE)
+    ttf_write_tbl(as.data.frame(ego), "enrich_go")
+    if (nrow(as.data.frame(ego))) print(ttf_ggsave(enrichplot::dotplot(ego, showCategory = 15) + labs(title = "GO BP ORA"), "enrich_go_dotplot"))
+    rp <- ReactomePA::enrichPathway(gene = entrez, organism = org$reactome, pvalueCutoff = params$alpha, readable = TRUE)
+    ttf_write_tbl(as.data.frame(rp), "enrich_reactome")
+    if (nrow(as.data.frame(rp))) print(enrichplot::dotplot(rp, showCategory = 15) + labs(title = "Reactome ORA"))
+  }
+  ranks <- res_df$log2FoldChange
+  names(ranks) <- res_df$gene
+  ranks <- sort(ranks[!is.na(ranks)], decreasing = TRUE)
+  msig <- tryCatch(
+    msigdbr::msigdbr(species = org$species, category = "H"),
+    error = function(e) {
+      sp <- if (grepl("sapiens|human", org$species, ignore.case = TRUE)) "HS" else "MM"
+      msigdbr::msigdbr(db_species = sp, collection = "H")
+    }
+  )
+  gene_col <- intersect(c("gene_symbol", "gs_gene", "symbol"), names(msig))
+  set_col <- intersect(c("gs_name", "gs_exact_source"), names(msig))
+  if (length(gene_col) && length(set_col)) {
+    paths <- split(msig[[gene_col[[1]]]], msig[[set_col[[1]]]])
+    fg <- fgsea::fgsea(pathways = paths, stats = ranks, minSize = 10, maxSize = 500)
+    fg <- fg[order(fg$padj, na.last = TRUE), ]
+    ttf_write_tbl(as.data.frame(fg), "fgsea_hallmark")
+    print(head(as.data.frame(fg), 15))
+  }
+}
+```
+
+<!-- SECTION: 06_optional_gsva_tf_activity | OPTIONAL: true | CLIENT_OFFERING: Pathway and TF activity -->
+
+# Pathway activity and TF activity
+
+Toggled with `params$run_pathway_activity`. `GSVA` Hallmarks and `decoupleR` when a prior network file is present.
+
+```{r 06_optional_gsva_tf_activity}
+# SECTION_ID: 06_optional_gsva_tf_activity
+# CLIENT_OFFERING: Pathway and TF activity
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: dds; optional tf_network.tsv; params$run_pathway_activity
+# OUTPUTS: results/rds/gsva_hallmark.rds; results/tables/decoupler_ulm.tsv; results/figures/gsva_heatmap.*
+if (!isTRUE(params$run_pathway_activity)) {
+  ttf_note("Pathway / TF activity is off (`params$run_pathway_activity = FALSE`).")
+} else if (is.null(dds)) {
+  ttf_note("GSVA skipped — no expression dataset.")
+} else {
+  library(GSVA)
+  library(msigdbr)
+  library(pheatmap)
+  library(decoupleR)
+  org <- ttf_orgdb()
+  vst <- DESeq2::vst(dds, blind = TRUE)
+  expr <- as.matrix(SummarizedExperiment::assay(vst))
+  msig <- tryCatch(
+    msigdbr::msigdbr(species = org$species, category = "H"),
+    error = function(e) {
+      sp <- if (grepl("sapiens|human", org$species, ignore.case = TRUE)) "HS" else "MM"
+      msigdbr::msigdbr(db_species = sp, collection = "H")
+    }
+  )
+  gene_col <- intersect(c("gene_symbol", "gs_gene", "symbol"), names(msig))
+  set_col <- intersect(c("gs_name", "gs_exact_source"), names(msig))
+  if (length(gene_col) && length(set_col)) {
+    paths <- split(as.character(msig[[gene_col[[1]]]]), msig[[set_col[[1]]]])
+    gs <- GSVA::gsva(GSVA::gsvaParam(exprData = expr, geneSets = paths, kcdf = "Gaussian"))
+    ttf_save_rds(gs, "gsva_hallmark")
+    grDevices::png(file.path(results_root, "figures", "gsva_heatmap.png"), width = 8, height = 7, units = "in", res = 120)
+    pheatmap::pheatmap(gs, show_colnames = FALSE, main = "GSVA Hallmark")
+    grDevices::dev.off()
+  }
+  net_hit <- ttf_find(c("tf_network.tsv", "dorothea.tsv", "decoupler_network.csv"))
+  if (ttf_nz(net_hit)) {
+    net <- ttf_read_table(net_hit)
+    act <- decoupleR::run_ulm(mat = expr, network = net, .source = names(net)[1], .target = names(net)[2], .mor = names(net)[3])
+    ttf_write_tbl(act, "decoupler_ulm")
+    print(head(act))
+  } else {
+    ttf_note("No TF prior (`tf_network.tsv` with source, target, mor). decoupleR skipped.")
+  }
+}
+```
+
+<!-- SECTION: 07_optional_coexpression_wgcna | OPTIONAL: true | CLIENT_OFFERING: Co-expression modules -->
+
+# Co-expression modules (WGCNA)
+
+Toggled with `params$run_coexpression`.
+
+```{r 07_optional_coexpression_wgcna}
+# SECTION_ID: 07_optional_coexpression_wgcna
+# CLIENT_OFFERING: Co-expression modules
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: dds; params$run_coexpression
+# OUTPUTS: results/tables/wgcna_modules.tsv; results/rds/wgcna_net.rds
+if (!isTRUE(params$run_coexpression)) {
+  ttf_note("WGCNA is off (`params$run_coexpression = FALSE`).")
+} else if (is.null(dds) || ncol(dds) < 8L) {
+  ttf_note("WGCNA skipped — need dds with n >= 8.")
+} else {
+  library(WGCNA)
+  WGCNA::allowWGCNAThreads()
+  vst <- DESeq2::vst(dds, blind = TRUE)
+  dat <- t(as.matrix(SummarizedExperiment::assay(vst)))
+  gsg <- WGCNA::goodSamplesGenes(dat, verbose = 0)
+  dat <- dat[gsg$goodSamples, gsg$goodGenes]
+  sft <- WGCNA::pickSoftThreshold(dat, powerVector = c(1:10, seq(12, 20, 2)), verbose = 0)
+  print(sft$fitIndices)
+  net <- WGCNA::blockwiseModules(dat, power = 6, TOMType = "signed", minModuleSize = 30, numericLabels = TRUE, saveTOMs = FALSE, verbose = 0)
+  ttf_save_rds(net, "wgcna_net")
+  ttf_write_tbl(data.frame(gene = names(net$colors), module = net$colors), "wgcna_modules")
+  cat("WGCNA modules: ", paste(sort(unique(net$colors)), collapse = ", "), "\n", sep = "")
+}
+```
+
+<!-- SECTION: 08_optional_splicing_isoforms | OPTIONAL: true | CLIENT_OFFERING: Exon/transcript usage and isoform switching -->
+
+# Differential exon/transcript usage and isoform switching
+
+Toggled with `params$run_splicing`. Needs DEXSeq flattened counts, DRIMSeq transcript counts, or IsoformSwitchAnalyzeR Salmon files.
+
+```{r 08_optional_splicing_isoforms}
+# SECTION_ID: 08_optional_splicing_isoforms
+# CLIENT_OFFERING: Exon/transcript usage and isoform switching
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: dexseq_counts.tsv and/or isoform_counts.csv; metadata; params$run_splicing
+# OUTPUTS: results/tables/dexseq_placeholder.tsv or DTU tables when counts exist
+if (!isTRUE(params$run_splicing)) {
+  ttf_note("Splicing / isoforms is off (`params$run_splicing = FALSE`).")
+} else {
+  library(DEXSeq)
+  library(DRIMSeq)
+  library(stageR)
+  library(IsoformSwitchAnalyzeR)
+  dex_hit <- ttf_find(c("dexseq_counts.tsv", "exon_counts.tsv", "dexseq.rds"))
+  iso_hit <- ttf_find(c("isoform_counts.csv", "isoform_counts.tsv", "transcript_counts.csv"))
+  if (ttf_nz(dex_hit)) {
+    ttf_note("DEXSeq counts at `", dex_hit, "`. TODO(BSA): DEXSeqDataSetFromHTSeq + DEXSeq(dds) using the flattened GTF from nf-core/rnaseq.")
+  } else {
+    ttf_note("No DEXSeq exon-count table.")
+  }
+  if (ttf_nz(iso_hit) && !is.null(meta) && group_col %in% names(meta)) {
+    iso <- ttf_read_table(iso_hit)
+    # TODO(BSA): first columns gene_id, feature_id; remaining = samples
+    counts <- as.data.frame(iso)
+    d <- DRIMSeq::dmDSdata(counts = counts, samples = data.frame(sample_id = rownames(meta), group = meta[[group_col]]))
+    ttf_save_rds(d, "drimseq_data")
+    ttf_note("DRIMSeq object saved. TODO(BSA): dmFilter + dmPrecision + dmFit + dmTest, then stageR::stageRTx.")
+  } else {
+    ttf_note("No isoform count table for DRIMSeq / IsoformSwitchAnalyzeR. Salmon quant.sf at transcript level is the usual nf-core/rnaseq input.")
+  }
+}
+```
+
+<!-- SECTION: 09_optional_clinical_survival | OPTIONAL: true | CLIENT_OFFERING: Clinical and survival associations -->
+
+# Clinical and survival associations
+
+Toggled with `params$run_survival`. Cox models on `params$group_col` and optionally on a GSVA score.
+
+```{r 09_optional_clinical_survival}
+# SECTION_ID: 09_optional_clinical_survival
+# CLIENT_OFFERING: Clinical and survival associations
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: meta with time_col + event_col; optional GSVA RDS; params$run_survival
+# OUTPUTS: results/tables/coxph_group.tsv; results/figures/km_group.*
+if (!isTRUE(params$run_survival)) {
+  ttf_note("Clinical / survival is off (`params$run_survival = FALSE`).")
+} else if (is.null(meta) || !all(c(params$time_col, params$event_col) %in% names(meta))) {
+  ttf_note("Survival skipped — need `", params$time_col, "` and `", params$event_col, "` in metadata.")
+} else {
+  library(survival)
+  library(survminer)
+  surv_df <- meta
+  surv_df$time <- as.numeric(surv_df[[params$time_col]])
+  surv_df$event <- as.numeric(surv_df[[params$event_col]])
+  if (group_col %in% names(surv_df)) {
+    fit <- survival::survfit(survival::Surv(time, event) ~ surv_df[[group_col]], data = surv_df)
+    p <- survminer::ggsurvplot(fit, data = surv_df, pval = TRUE, risk.table = TRUE, title = "KM by group")
+    ggplot2::ggsave(file.path(results_root, "figures", "km_group.png"), p$plot, width = 8, height = 5, dpi = 120)
+    ggplot2::ggsave(file.path(results_root, "figures", "km_group.pdf"), p$plot, width = 8, height = 5)
+    print(p)
+    cox <- survival::coxph(survival::Surv(time, event) ~ surv_df[[group_col]], data = surv_df)
+    ttf_write_tbl(broom::tidy(cox, exponentiate = TRUE), "coxph_group")
+  }
+}
+```
+
+<!-- SECTION: 10_limitations_methods_session | OPTIONAL: false | CLIENT_OFFERING: Methods, limitations, session -->
+
+# Methods, limitations, and session
+
+## Methods (edit for the client report)
+
+- **Ingest:** DESeq2 / counts / Salmon `tximport`+`tximeta`; min count 10.
+- **EDA:** VST, `PCAtools`, correlation heatmap, `variancePartition`; SVA/Harmony if `batch` exists.
+- **DE:** DESeq2 + apeglm (+ ashr, IHW); edgeR exactTest and limma-voom sensitivity.
+- **Enrichment:** clusterProfiler GO BP, ReactomePA, fgsea Hallmarks.
+- **Optional:** GSVA + decoupleR; WGCNA; DEXSeq/DRIMSeq/IsoformSwitchAnalyzeR; Cox/KM.
+- **TODO(BSA):** aligner/quantifier, GTF build, and strandedness from nf-core/rnaseq.
+
+## Limitations
+
+- Only Human/Mouse OrgDbs are installed. Pathway activity needs matched gene IDs.
+- WGCNA is unstable for small *n*. DTU needs exon/isoform counts, not gene counts.
+- Shrinkage and independent filtering change the gene list — pin the DESeq2 version from sessionInfo.
+
+```{r 10_limitations_methods_session}
+# SECTION_ID: 10_limitations_methods_session
+# CLIENT_OFFERING: Methods, limitations, session
+# DEPENDS_ON: 00_setup_params
+# SAFE_TO_REMOVE: no
+# INPUTS: /opt/ttf/manifest.json
+# OUTPUTS: sessionInfo in HTML
+manifest_path <- "/opt/ttf/manifest.json"
+if (file.exists(manifest_path)) {
+  man <- jsonlite::fromJSON(manifest_path, simplifyVector = TRUE)
+  cat("Image: ", man$image, "\nR: ", man$r_version, " | Bioconductor: ", man$bioconductor_version, "\n", sep = "")
+  cat("Installed packages in manifest: ", length(man$packages), "\n", sep = "")
+} else {
+  ttf_note("No `/opt/ttf/manifest.json` (not running inside a TTF report image).")
+}
+sessionInfo()
+```

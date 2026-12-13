@@ -1,0 +1,1966 @@
+{
+  "schema_version": 1,
+  "registry": "ghcr.io/treetopunder",
+  "domains": {
+    "microbiome": {
+      "image": "ghcr.io/treetopunder/r-report-microbiome:latest",
+      "template_path": "templates/microbiome/report.Rmd",
+      "params": {
+        "project_title": {
+          "type": "string"
+        },
+        "client_name": {
+          "type": "string"
+        },
+        "analysis_date": {
+          "type": "string",
+          "default": ""
+        },
+        "input_dir": {
+          "type": "string",
+          "default": ""
+        },
+        "metadata_file": {
+          "type": "string",
+          "default": "metadata.csv"
+        },
+        "group_col": {
+          "type": "string",
+          "default": "group"
+        },
+        "contrast": {
+          "type": "string",
+          "default": "Treatment,Control"
+        },
+        "covariates": {
+          "type": "string",
+          "default": ""
+        },
+        "alpha": {
+          "type": "number",
+          "default": 0.05
+        },
+        "tax_rank": {
+          "type": "string",
+          "default": "Genus"
+        },
+        "min_prevalence": {
+          "type": "number",
+          "default": 0.1
+        },
+        "min_lib_size": {
+          "type": "number",
+          "default": 1000
+        },
+        "sample_id_col": {
+          "type": "string",
+          "default": "sample_id"
+        },
+        "subject_col": {
+          "type": "string",
+          "default": "subject"
+        },
+        "batch_col": {
+          "type": "string",
+          "default": "batch"
+        },
+        "time_col": {
+          "type": "string",
+          "default": "time"
+        },
+        "event_col": {
+          "type": "string",
+          "default": "event"
+        },
+        "results_dir": {
+          "type": "string",
+          "default": "results"
+        },
+        "run_network": {
+          "type": "boolean",
+          "default": true,
+          "toggles": "07_cooccurrence_network"
+        },
+        "run_ml": {
+          "type": "boolean",
+          "default": true,
+          "toggles": "08_optional_biomarkers_ml"
+        },
+        "run_functional": {
+          "type": "boolean",
+          "default": true,
+          "toggles": "09_optional_functional"
+        },
+        "run_survival": {
+          "type": "boolean",
+          "default": true,
+          "toggles": "10_optional_clinical_survival"
+        }
+      },
+      "sections": [
+        {
+          "id": "00_setup_params",
+          "title": "Setup and parameters",
+          "client_offering": "Setup and parameters",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "00_setup_params"
+          ],
+          "packages": [
+            "knitr",
+            "jsonlite",
+            "tidyverse",
+            "janitor",
+            "gtsummary",
+            "fs",
+            "ggplot2"
+          ],
+          "depends_on": [],
+          "safe_to_remove": false,
+          "inputs": [
+            "YAML params"
+          ],
+          "outputs": [
+            "results/{tables,figures,rds}/",
+            "ttf_* helpers"
+          ]
+        },
+        {
+          "id": "01_ingest_qc",
+          "title": "Ingest, decontam, rarefaction, prevalence filter",
+          "client_offering": "Ingest, decontam, rarefaction, prevalence filter",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "01_ingest_qc"
+          ],
+          "packages": [
+            "phyloseq",
+            "biomformat",
+            "decontam",
+            "vegan",
+            "iNEXT",
+            "ape",
+            "mia"
+          ],
+          "depends_on": [
+            "00_setup_params"
+          ],
+          "safe_to_remove": false,
+          "inputs": [
+            "input_dir phyloseq.rds|counts.csv|*.biom",
+            "metadata.csv"
+          ],
+          "outputs": [
+            "ps",
+            "meta",
+            "results/rds/phyloseq_qc.rds",
+            "results/tables/library_sizes.tsv"
+          ]
+        },
+        {
+          "id": "02_cohort_summary",
+          "title": "Cohort summary",
+          "client_offering": "Cohort summary",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "02_cohort_summary"
+          ],
+          "packages": [
+            "gtsummary"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "meta",
+            "group_col"
+          ],
+          "outputs": [
+            "results/tables/cohort_summary.tsv"
+          ]
+        },
+        {
+          "id": "03_alpha_diversity",
+          "title": "Alpha diversity",
+          "client_offering": "Alpha diversity",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "03_alpha_diversity"
+          ],
+          "packages": [
+            "vegan",
+            "ggpubr",
+            "lme4",
+            "lmerTest",
+            "broom.mixed"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "ps",
+            "meta",
+            "optional subject_col"
+          ],
+          "outputs": [
+            "results/tables/alpha_diversity.tsv",
+            "results/figures/alpha_diversity.*"
+          ]
+        },
+        {
+          "id": "04_beta_diversity",
+          "title": "Beta diversity",
+          "client_offering": "Beta diversity",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "04_beta_diversity"
+          ],
+          "packages": [
+            "vegan",
+            "ape",
+            "zCompositions",
+            "compositions",
+            "GUniFrac",
+            "MMUPHin",
+            "sva"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "ps",
+            "meta",
+            "optional tree",
+            "batch_col"
+          ],
+          "outputs": [
+            "results/tables/permanova.tsv",
+            "results/figures/pcoa_bray.*",
+            "results/rds/beta_distances.rds"
+          ]
+        },
+        {
+          "id": "05_taxonomic_composition",
+          "title": "Taxonomic composition and core microbiome",
+          "client_offering": "Taxonomic composition and core microbiome",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "05_taxonomic_composition"
+          ],
+          "packages": [
+            "microViz",
+            "microbiome",
+            "ComplexHeatmap",
+            "circlize"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "ps with tax_table",
+            "tax_rank"
+          ],
+          "outputs": [
+            "results/tables/core_taxa.tsv",
+            "results/figures/composition_bars.*"
+          ]
+        },
+        {
+          "id": "06_differential_abundance",
+          "title": "Differential abundance consensus",
+          "client_offering": "Differential abundance consensus",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "06_differential_abundance"
+          ],
+          "packages": [
+            "DESeq2",
+            "ANCOMBC",
+            "Maaslin2",
+            "ALDEx2",
+            "corncob"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "ps",
+            "meta",
+            "group_col",
+            "contrast"
+          ],
+          "outputs": [
+            "results/tables/da_*.tsv",
+            "results/tables/da_consensus_overlap.tsv"
+          ]
+        },
+        {
+          "id": "07_cooccurrence_network",
+          "title": "Co-occurrence network",
+          "client_offering": "Co-occurrence network",
+          "optional": true,
+          "param_toggle": "run_network",
+          "chunks": [
+            "07_cooccurrence_network"
+          ],
+          "packages": [
+            "igraph",
+            "tidygraph",
+            "ggraph"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "ps",
+            "params$run_network"
+          ],
+          "outputs": [
+            "results/tables/network_edges.tsv",
+            "results/figures/cooccurrence_network.*"
+          ]
+        },
+        {
+          "id": "08_optional_biomarkers_ml",
+          "title": "Biomarkers and ML",
+          "client_offering": "Biomarkers and ML",
+          "optional": true,
+          "param_toggle": "run_ml",
+          "chunks": [
+            "08_optional_biomarkers_ml"
+          ],
+          "packages": [
+            "SIAMCAT",
+            "ranger",
+            "pROC",
+            "PRROC",
+            "tidymodels",
+            "mixOmics"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "ps",
+            "meta",
+            "group_col",
+            "params$run_ml"
+          ],
+          "outputs": [
+            "results/tables/ml_siamcat_assoc.tsv",
+            "results/figures/ml_roc.*"
+          ]
+        },
+        {
+          "id": "09_optional_functional",
+          "title": "Functional profiling",
+          "client_offering": "Functional profiling",
+          "optional": true,
+          "param_toggle": "run_functional",
+          "chunks": [
+            "09_optional_functional"
+          ],
+          "packages": [
+            "ggpicrust2",
+            "clusterProfiler",
+            "enrichplot"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "pred_metagenome_unstrat.tsv",
+            "meta",
+            "params$run_functional"
+          ],
+          "outputs": [
+            "results/tables/pathway_daa.tsv",
+            "results/figures/pathway_errorbar.*"
+          ]
+        },
+        {
+          "id": "10_optional_clinical_survival",
+          "title": "Clinical and survival associations",
+          "client_offering": "Clinical and survival associations",
+          "optional": true,
+          "param_toggle": "run_survival",
+          "chunks": [
+            "10_optional_clinical_survival"
+          ],
+          "packages": [
+            "survival",
+            "survminer",
+            "broom"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "meta time_col event_col",
+            "params$run_survival"
+          ],
+          "outputs": [
+            "results/tables/coxph_group.tsv",
+            "results/figures/km_group.*"
+          ]
+        },
+        {
+          "id": "11_limitations_methods_session",
+          "title": "Methods, limitations, session",
+          "client_offering": "Methods, limitations, session",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "11_limitations_methods_session"
+          ],
+          "packages": [
+            "jsonlite"
+          ],
+          "depends_on": [
+            "00_setup_params"
+          ],
+          "safe_to_remove": false,
+          "inputs": [
+            "/opt/ttf/manifest.json"
+          ],
+          "outputs": [
+            "sessionInfo in HTML"
+          ]
+        }
+      ]
+    },
+    "rnaseq": {
+      "image": "ghcr.io/treetopunder/r-report-rnaseq:latest",
+      "template_path": "templates/rnaseq/report.Rmd",
+      "params": {
+        "project_title": {
+          "type": "string"
+        },
+        "client_name": {
+          "type": "string"
+        },
+        "analysis_date": {
+          "type": "string",
+          "default": ""
+        },
+        "input_dir": {
+          "type": "string",
+          "default": ""
+        },
+        "metadata_file": {
+          "type": "string",
+          "default": "metadata.csv"
+        },
+        "group_col": {
+          "type": "string",
+          "default": "group"
+        },
+        "contrast": {
+          "type": "string",
+          "default": "Treatment,Control"
+        },
+        "covariates": {
+          "type": "string",
+          "default": ""
+        },
+        "alpha": {
+          "type": "number",
+          "default": 0.05
+        },
+        "lfc_threshold": {
+          "type": "number",
+          "default": 1
+        },
+        "organism": {
+          "type": "string",
+          "default": "hs"
+        },
+        "sample_id_col": {
+          "type": "string",
+          "default": "sample_id"
+        },
+        "batch_col": {
+          "type": "string",
+          "default": "batch"
+        },
+        "time_col": {
+          "type": "string",
+          "default": "time"
+        },
+        "event_col": {
+          "type": "string",
+          "default": "event"
+        },
+        "results_dir": {
+          "type": "string",
+          "default": "results"
+        },
+        "run_pathway_activity": {
+          "type": "boolean",
+          "default": true,
+          "toggles": "06_optional_gsva_tf_activity"
+        },
+        "run_coexpression": {
+          "type": "boolean",
+          "default": true,
+          "toggles": "07_optional_coexpression_wgcna"
+        },
+        "run_splicing": {
+          "type": "boolean",
+          "default": true,
+          "toggles": "08_optional_splicing_isoforms"
+        },
+        "run_survival": {
+          "type": "boolean",
+          "default": true,
+          "toggles": "09_optional_clinical_survival"
+        }
+      },
+      "sections": [
+        {
+          "id": "00_setup_params",
+          "title": "Setup and parameters",
+          "client_offering": "Setup and parameters",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "00_setup_params"
+          ],
+          "packages": [
+            "knitr",
+            "jsonlite",
+            "tidyverse",
+            "janitor",
+            "gtsummary",
+            "fs",
+            "ggplot2"
+          ],
+          "depends_on": [],
+          "safe_to_remove": false,
+          "inputs": [
+            "YAML params"
+          ],
+          "outputs": [
+            "results/{tables,figures,rds}/",
+            "ttf_* helpers"
+          ]
+        },
+        {
+          "id": "01_ingest_qc",
+          "title": "Ingest, gene filter, library QC",
+          "client_offering": "Ingest, gene filter, library QC",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "01_ingest_qc"
+          ],
+          "packages": [
+            "DESeq2",
+            "SummarizedExperiment",
+            "tximport",
+            "tximeta"
+          ],
+          "depends_on": [
+            "00_setup_params"
+          ],
+          "safe_to_remove": false,
+          "inputs": [
+            "dds.rds|counts.csv|quant.sf+tx2gene.csv",
+            "metadata.csv"
+          ],
+          "outputs": [
+            "dds",
+            "meta",
+            "results/rds/dds_filtered.rds"
+          ]
+        },
+        {
+          "id": "02_cohort_summary",
+          "title": "Cohort summary",
+          "client_offering": "Cohort summary",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "02_cohort_summary"
+          ],
+          "packages": [
+            "gtsummary"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "meta",
+            "group_col"
+          ],
+          "outputs": [
+            "results/tables/cohort_summary.tsv"
+          ]
+        },
+        {
+          "id": "03_eda_pca_batch",
+          "title": "EDA, PCA, correlation, batch",
+          "client_offering": "EDA, PCA, correlation, batch",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "03_eda_pca_batch"
+          ],
+          "packages": [
+            "PCAtools",
+            "sva",
+            "RUVSeq",
+            "variancePartition",
+            "harmony",
+            "pheatmap"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "dds",
+            "optional batch_col"
+          ],
+          "outputs": [
+            "results/figures/pca_biplot.*",
+            "results/tables/variance_partition.tsv"
+          ]
+        },
+        {
+          "id": "04_differential_expression",
+          "title": "Differential expression",
+          "client_offering": "Differential expression",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "04_differential_expression"
+          ],
+          "packages": [
+            "DESeq2",
+            "apeglm",
+            "ashr",
+            "IHW",
+            "EnhancedVolcano",
+            "edgeR",
+            "limma",
+            "pheatmap"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "dds",
+            "group_col",
+            "contrast"
+          ],
+          "outputs": [
+            "results/tables/de_deseq2.tsv",
+            "results/tables/de_edger.tsv",
+            "results/rds/res_df.rds"
+          ]
+        },
+        {
+          "id": "05_functional_enrichment",
+          "title": "Functional enrichment",
+          "client_offering": "Functional enrichment",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "05_functional_enrichment"
+          ],
+          "packages": [
+            "clusterProfiler",
+            "enrichplot",
+            "fgsea",
+            "msigdbr",
+            "ReactomePA",
+            "AnnotationDbi",
+            "org.Hs.eg.db",
+            "org.Mm.eg.db"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "res_df or results/rds/res_df.rds"
+          ],
+          "outputs": [
+            "results/tables/enrich_go.tsv",
+            "results/tables/fgsea_hallmark.tsv"
+          ]
+        },
+        {
+          "id": "06_optional_gsva_tf_activity",
+          "title": "Pathway and TF activity",
+          "client_offering": "Pathway and TF activity",
+          "optional": true,
+          "param_toggle": "run_pathway_activity",
+          "chunks": [
+            "06_optional_gsva_tf_activity"
+          ],
+          "packages": [
+            "GSVA",
+            "msigdbr",
+            "pheatmap",
+            "decoupleR"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "dds",
+            "optional tf_network.tsv"
+          ],
+          "outputs": [
+            "results/rds/gsva_hallmark.rds",
+            "results/tables/decoupler_ulm.tsv"
+          ]
+        },
+        {
+          "id": "07_optional_coexpression_wgcna",
+          "title": "Co-expression modules",
+          "client_offering": "Co-expression modules",
+          "optional": true,
+          "param_toggle": "run_coexpression",
+          "chunks": [
+            "07_optional_coexpression_wgcna"
+          ],
+          "packages": [
+            "WGCNA"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "dds",
+            "params$run_coexpression"
+          ],
+          "outputs": [
+            "results/tables/wgcna_modules.tsv",
+            "results/rds/wgcna_net.rds"
+          ]
+        },
+        {
+          "id": "08_optional_splicing_isoforms",
+          "title": "Exon/transcript usage and isoform switching",
+          "client_offering": "Exon/transcript usage and isoform switching",
+          "optional": true,
+          "param_toggle": "run_splicing",
+          "chunks": [
+            "08_optional_splicing_isoforms"
+          ],
+          "packages": [
+            "DEXSeq",
+            "DRIMSeq",
+            "stageR",
+            "IsoformSwitchAnalyzeR"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "dexseq_counts.tsv and/or isoform_counts.csv"
+          ],
+          "outputs": [
+            "results/rds/drimseq_data.rds"
+          ]
+        },
+        {
+          "id": "09_optional_clinical_survival",
+          "title": "Clinical and survival associations",
+          "client_offering": "Clinical and survival associations",
+          "optional": true,
+          "param_toggle": "run_survival",
+          "chunks": [
+            "09_optional_clinical_survival"
+          ],
+          "packages": [
+            "survival",
+            "survminer",
+            "broom"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "meta time_col event_col"
+          ],
+          "outputs": [
+            "results/tables/coxph_group.tsv",
+            "results/figures/km_group.*"
+          ]
+        },
+        {
+          "id": "10_limitations_methods_session",
+          "title": "Methods, limitations, session",
+          "client_offering": "Methods, limitations, session",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "10_limitations_methods_session"
+          ],
+          "packages": [
+            "jsonlite"
+          ],
+          "depends_on": [
+            "00_setup_params"
+          ],
+          "safe_to_remove": false,
+          "inputs": [
+            "/opt/ttf/manifest.json"
+          ],
+          "outputs": [
+            "sessionInfo in HTML"
+          ]
+        }
+      ]
+    },
+    "chipseq": {
+      "image": "ghcr.io/treetopunder/r-report-chipseq:latest",
+      "template_path": "templates/chipseq/report.Rmd",
+      "params": {
+        "project_title": {
+          "type": "string"
+        },
+        "client_name": {
+          "type": "string"
+        },
+        "analysis_date": {
+          "type": "string",
+          "default": ""
+        },
+        "input_dir": {
+          "type": "string",
+          "default": ""
+        },
+        "metadata_file": {
+          "type": "string",
+          "default": "metadata.csv"
+        },
+        "group_col": {
+          "type": "string",
+          "default": "group"
+        },
+        "contrast": {
+          "type": "string",
+          "default": "Treatment,Control"
+        },
+        "covariates": {
+          "type": "string",
+          "default": ""
+        },
+        "alpha": {
+          "type": "number",
+          "default": 0.05
+        },
+        "genome": {
+          "type": "string",
+          "default": "hg38"
+        },
+        "sample_id_col": {
+          "type": "string",
+          "default": "sample_id"
+        },
+        "results_dir": {
+          "type": "string",
+          "default": "results"
+        },
+        "run_motifs": {
+          "type": "boolean",
+          "default": true,
+          "toggles": "08_optional_motif_enrichment"
+        },
+        "run_tracks": {
+          "type": "boolean",
+          "default": true,
+          "toggles": "09_optional_tracks"
+        }
+      },
+      "sections": [
+        {
+          "id": "00_setup_params",
+          "title": "Setup and parameters",
+          "client_offering": "Setup and parameters",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "00_setup_params"
+          ],
+          "packages": [
+            "knitr",
+            "jsonlite",
+            "tidyverse",
+            "janitor",
+            "gtsummary",
+            "fs",
+            "ggplot2"
+          ],
+          "depends_on": [],
+          "safe_to_remove": false,
+          "inputs": [
+            "YAML params"
+          ],
+          "outputs": [
+            "results/{tables,figures,rds}/",
+            "ttf_* helpers"
+          ]
+        },
+        {
+          "id": "01_ingest_qc",
+          "title": "Ingest, peak QC, FRiP",
+          "client_offering": "Ingest, peak QC, FRiP",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "01_ingest_qc"
+          ],
+          "packages": [
+            "DiffBind",
+            "GenomicRanges",
+            "rtracklayer",
+            "Rsamtools",
+            "ChIPQC"
+          ],
+          "depends_on": [
+            "00_setup_params"
+          ],
+          "safe_to_remove": false,
+          "inputs": [
+            "dba.rds|samplesheet.csv|*.bed|*.bam",
+            "metadata.csv"
+          ],
+          "outputs": [
+            "dba_obj",
+            "peaks",
+            "meta",
+            "results/tables/peak_width_qc.tsv"
+          ]
+        },
+        {
+          "id": "02_cohort_summary",
+          "title": "Cohort summary",
+          "client_offering": "Cohort summary",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "02_cohort_summary"
+          ],
+          "packages": [
+            "gtsummary"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "meta",
+            "group_col"
+          ],
+          "outputs": [
+            "results/tables/cohort_summary.tsv"
+          ]
+        },
+        {
+          "id": "03_consensus_peaks_eda",
+          "title": "Consensus peaks and occupancy EDA",
+          "client_offering": "Consensus peaks and occupancy EDA",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "03_consensus_peaks_eda"
+          ],
+          "packages": [
+            "DiffBind"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "dba_obj"
+          ],
+          "outputs": [
+            "results/rds/dba_consensus.rds"
+          ]
+        },
+        {
+          "id": "04_differential_binding",
+          "title": "Differential binding",
+          "client_offering": "Differential binding",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "04_differential_binding"
+          ],
+          "packages": [
+            "DiffBind",
+            "csaw",
+            "MAnorm2"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "dba_obj",
+            "optional BAM",
+            "optional occupancy table"
+          ],
+          "outputs": [
+            "results/rds/diffbind_report.rds",
+            "results/tables/diffbind_report.tsv"
+          ]
+        },
+        {
+          "id": "05_signal_heatmaps_metagene",
+          "title": "Signal heatmaps and metagene profiles",
+          "client_offering": "Signal heatmaps and metagene profiles",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "05_signal_heatmaps_metagene"
+          ],
+          "packages": [
+            "EnrichedHeatmap",
+            "soGGi",
+            "profileplyr",
+            "TxDb.Hsapiens.UCSC.hg38.knownGene",
+            "GenomicFeatures"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "peaks or dba_obj",
+            "BigWig or BAM",
+            "hg38 TxDb"
+          ],
+          "outputs": [
+            "results/figures/enrichedheatmap.png",
+            "results/rds/profile_matrix.rds"
+          ]
+        },
+        {
+          "id": "06_peak_annotation_genomic_dist",
+          "title": "Peak annotation and genomic distribution",
+          "client_offering": "Peak annotation and genomic distribution",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "06_peak_annotation_genomic_dist"
+          ],
+          "packages": [
+            "ChIPseeker",
+            "ChIPpeakAnno",
+            "annotatr",
+            "TxDb.Hsapiens.UCSC.hg38.knownGene",
+            "org.Hs.eg.db"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "peaks / dba_obj GRanges"
+          ],
+          "outputs": [
+            "results/tables/chipseeker_annotation.tsv"
+          ]
+        },
+        {
+          "id": "07_functional_enrichment",
+          "title": "Functional enrichment",
+          "client_offering": "Functional enrichment",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "07_functional_enrichment"
+          ],
+          "packages": [
+            "rGREAT"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "peak GRanges hg38"
+          ],
+          "outputs": [
+            "results/tables/rgreat_go_bp.tsv"
+          ]
+        },
+        {
+          "id": "08_optional_motif_enrichment",
+          "title": "Motif enrichment and chromatin variability",
+          "client_offering": "Motif enrichment and chromatin variability",
+          "optional": true,
+          "param_toggle": "run_motifs",
+          "chunks": [
+            "08_optional_motif_enrichment"
+          ],
+          "packages": [
+            "TFBSTools",
+            "JASPAR2024",
+            "motifmatchr",
+            "BSgenome.Hsapiens.UCSC.hg38",
+            "monaLisa",
+            "chromVAR",
+            "Matrix"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "peak GRanges",
+            "BSgenome hg38"
+          ],
+          "outputs": [
+            "results/tables/motif_hit_rate.tsv",
+            "results/rds/motifmatch.rds"
+          ]
+        },
+        {
+          "id": "09_optional_tracks",
+          "title": "Locus genome tracks",
+          "client_offering": "Locus genome tracks",
+          "optional": true,
+          "param_toggle": "run_tracks",
+          "chunks": [
+            "09_optional_tracks"
+          ],
+          "packages": [
+            "Gviz",
+            "plotgardener",
+            "karyoploteR",
+            "TxDb.Hsapiens.UCSC.hg38.knownGene"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "peak GRanges",
+            "optional BigWig"
+          ],
+          "outputs": [
+            "results/figures/gviz_locus.png",
+            "results/figures/karyoplote.png"
+          ]
+        },
+        {
+          "id": "10_limitations_methods_session",
+          "title": "Methods, limitations, session",
+          "client_offering": "Methods, limitations, session",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "10_limitations_methods_session"
+          ],
+          "packages": [
+            "jsonlite"
+          ],
+          "depends_on": [
+            "00_setup_params"
+          ],
+          "safe_to_remove": false,
+          "inputs": [
+            "/opt/ttf/manifest.json"
+          ],
+          "outputs": [
+            "sessionInfo in HTML"
+          ]
+        }
+      ]
+    },
+    "gwas": {
+      "image": "ghcr.io/treetopunder/r-report-gwas:latest",
+      "template_path": "templates/gwas/report.Rmd",
+      "params": {
+        "project_title": {
+          "type": "string"
+        },
+        "client_name": {
+          "type": "string"
+        },
+        "analysis_date": {
+          "type": "string",
+          "default": ""
+        },
+        "input_dir": {
+          "type": "string",
+          "default": ""
+        },
+        "metadata_file": {
+          "type": "string",
+          "default": "metadata.csv"
+        },
+        "group_col": {
+          "type": "string",
+          "default": "group"
+        },
+        "contrast": {
+          "type": "string",
+          "default": "Case,Control"
+        },
+        "covariates": {
+          "type": "string",
+          "default": ""
+        },
+        "alpha": {
+          "type": "number",
+          "default": 5e-08
+        },
+        "p_threshold": {
+          "type": "number",
+          "default": 5e-08
+        },
+        "sample_id_col": {
+          "type": "string",
+          "default": "sample_id"
+        },
+        "time_col": {
+          "type": "string",
+          "default": "time"
+        },
+        "event_col": {
+          "type": "string",
+          "default": "event"
+        },
+        "secondary_sumstats_file": {
+          "type": "string",
+          "default": ""
+        },
+        "results_dir": {
+          "type": "string",
+          "default": "results"
+        },
+        "run_finemapping": {
+          "type": "boolean",
+          "default": true,
+          "toggles": "06_optional_finemapping"
+        },
+        "run_coloc": {
+          "type": "boolean",
+          "default": true,
+          "toggles": "07_optional_coloc"
+        },
+        "run_mr": {
+          "type": "boolean",
+          "default": true,
+          "toggles": "08_optional_mr"
+        },
+        "run_prs": {
+          "type": "boolean",
+          "default": true,
+          "toggles": "09_optional_prs"
+        },
+        "run_survival": {
+          "type": "boolean",
+          "default": true,
+          "toggles": "10_optional_clinical_survival"
+        }
+      },
+      "sections": [
+        {
+          "id": "00_setup_params",
+          "title": "Setup and parameters",
+          "client_offering": "Setup and parameters",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "00_setup_params"
+          ],
+          "packages": [
+            "knitr",
+            "jsonlite",
+            "tidyverse",
+            "janitor",
+            "gtsummary",
+            "fs",
+            "ggplot2"
+          ],
+          "depends_on": [],
+          "safe_to_remove": false,
+          "inputs": [
+            "YAML params"
+          ],
+          "outputs": [
+            "results/{tables,figures,rds}/",
+            "ttf_* helpers"
+          ]
+        },
+        {
+          "id": "01_ingest_qc",
+          "title": "Ingest, sumstats/VCF QC",
+          "client_offering": "Ingest, sumstats/VCF QC",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "01_ingest_qc"
+          ],
+          "packages": [
+            "MungeSumstats",
+            "vcfR",
+            "data.table"
+          ],
+          "depends_on": [
+            "00_setup_params"
+          ],
+          "safe_to_remove": false,
+          "inputs": [
+            "sumstats.tsv",
+            "optional *.vcf",
+            "metadata.csv"
+          ],
+          "outputs": [
+            "gwas",
+            "meta",
+            "results/tables/sumstats_qc.tsv"
+          ]
+        },
+        {
+          "id": "02_cohort_summary",
+          "title": "Cohort summary",
+          "client_offering": "Cohort summary",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "02_cohort_summary"
+          ],
+          "packages": [
+            "gtsummary"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "meta",
+            "group_col"
+          ],
+          "outputs": [
+            "results/tables/cohort_summary.tsv"
+          ]
+        },
+        {
+          "id": "03_manhattan_qq_loci",
+          "title": "Manhattan, QQ, and lead loci",
+          "client_offering": "Manhattan, QQ, and lead loci",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "03_manhattan_qq_loci"
+          ],
+          "packages": [
+            "qqman",
+            "CMplot",
+            "topr"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "gwas with chr, bp, p"
+          ],
+          "outputs": [
+            "results/tables/lead_loci.tsv"
+          ]
+        },
+        {
+          "id": "04_regional_association",
+          "title": "Regional locus plots",
+          "client_offering": "Regional locus plots",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "04_regional_association"
+          ],
+          "packages": [
+            "locuszoomr",
+            "topr",
+            "AnnotationHub"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "gwas",
+            "leads"
+          ],
+          "outputs": [
+            "results/figures/locuszoom_*.png"
+          ]
+        },
+        {
+          "id": "05_variant_gene_annotation",
+          "title": "Variant and gene annotation",
+          "client_offering": "Variant and gene annotation",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "05_variant_gene_annotation"
+          ],
+          "packages": [
+            "VariantAnnotation",
+            "TxDb.Hsapiens.UCSC.hg38.knownGene",
+            "biomaRt",
+            "rtracklayer"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "leads",
+            "optional genes.gtf"
+          ],
+          "outputs": [
+            "results/tables/lead_txdb_location.tsv"
+          ]
+        },
+        {
+          "id": "06_optional_finemapping",
+          "title": "Statistical fine-mapping",
+          "client_offering": "Statistical fine-mapping",
+          "optional": true,
+          "param_toggle": "run_finemapping",
+          "chunks": [
+            "06_optional_finemapping"
+          ],
+          "packages": [
+            "susieR"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "gwas",
+            "leads",
+            "ld.rds"
+          ],
+          "outputs": [
+            "results/rds/susie_fit.rds",
+            "results/tables/susie_pip.tsv"
+          ]
+        },
+        {
+          "id": "07_optional_coloc",
+          "title": "Colocalisation",
+          "client_offering": "Colocalisation",
+          "optional": true,
+          "param_toggle": "run_coloc",
+          "chunks": [
+            "07_optional_coloc"
+          ],
+          "packages": [
+            "coloc"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "gwas",
+            "secondary_sumstats"
+          ],
+          "outputs": [
+            "results/tables/coloc_summary.tsv"
+          ]
+        },
+        {
+          "id": "08_optional_mr",
+          "title": "Mendelian randomisation",
+          "client_offering": "Mendelian randomisation",
+          "optional": true,
+          "param_toggle": "run_mr",
+          "chunks": [
+            "08_optional_mr"
+          ],
+          "packages": [
+            "MendelianRandomization"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "gwas",
+            "secondary_sumstats"
+          ],
+          "outputs": [
+            "results/tables/mr_ivw.tsv"
+          ]
+        },
+        {
+          "id": "09_optional_prs",
+          "title": "Polygenic risk scores",
+          "client_offering": "Polygenic risk scores",
+          "optional": true,
+          "param_toggle": "run_prs",
+          "chunks": [
+            "09_optional_prs"
+          ],
+          "packages": [
+            "bigsnpr",
+            "bigstatsr"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "PLINK bed/bim/fam",
+            "gwas betas"
+          ],
+          "outputs": [
+            "results/rds/bigsnp_dims.rds"
+          ]
+        },
+        {
+          "id": "10_optional_clinical_survival",
+          "title": "Clinical and survival evaluation",
+          "client_offering": "Clinical and survival evaluation",
+          "optional": true,
+          "param_toggle": "run_survival",
+          "chunks": [
+            "10_optional_clinical_survival"
+          ],
+          "packages": [
+            "survival",
+            "survminer",
+            "broom"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "meta time_col event_col"
+          ],
+          "outputs": [
+            "results/tables/coxph_group.tsv"
+          ]
+        },
+        {
+          "id": "11_limitations_methods_session",
+          "title": "Methods, limitations, session",
+          "client_offering": "Methods, limitations, session",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "11_limitations_methods_session"
+          ],
+          "packages": [
+            "jsonlite"
+          ],
+          "depends_on": [
+            "00_setup_params"
+          ],
+          "safe_to_remove": false,
+          "inputs": [
+            "/opt/ttf/manifest.json"
+          ],
+          "outputs": [
+            "sessionInfo in HTML"
+          ]
+        }
+      ]
+    },
+    "ecoevo": {
+      "image": "ghcr.io/treetopunder/r-report-ecoevo:latest",
+      "template_path": "templates/ecoevo/report.Rmd",
+      "params": {
+        "project_title": {
+          "type": "string"
+        },
+        "client_name": {
+          "type": "string"
+        },
+        "analysis_date": {
+          "type": "string",
+          "default": ""
+        },
+        "input_dir": {
+          "type": "string",
+          "default": ""
+        },
+        "metadata_file": {
+          "type": "string",
+          "default": "metadata.csv"
+        },
+        "group_col": {
+          "type": "string",
+          "default": "group"
+        },
+        "contrast": {
+          "type": "string",
+          "default": "Treatment,Control"
+        },
+        "covariates": {
+          "type": "string",
+          "default": ""
+        },
+        "alpha": {
+          "type": "number",
+          "default": 0.05
+        },
+        "sample_id_col": {
+          "type": "string",
+          "default": "sample_id"
+        },
+        "results_dir": {
+          "type": "string",
+          "default": "results"
+        },
+        "run_pangenome": {
+          "type": "boolean",
+          "default": true,
+          "toggles": "06_optional_pangenome_synteny"
+        },
+        "run_comparative": {
+          "type": "boolean",
+          "default": true,
+          "toggles": "07_optional_comparative_dating"
+        }
+      },
+      "sections": [
+        {
+          "id": "00_setup_params",
+          "title": "Setup and parameters",
+          "client_offering": "Setup and parameters",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "00_setup_params"
+          ],
+          "packages": [
+            "knitr",
+            "jsonlite",
+            "tidyverse",
+            "janitor",
+            "gtsummary",
+            "fs",
+            "ggplot2"
+          ],
+          "depends_on": [],
+          "safe_to_remove": false,
+          "inputs": [
+            "YAML params"
+          ],
+          "outputs": [
+            "results/{tables,figures,rds}/",
+            "ttf_* helpers"
+          ]
+        },
+        {
+          "id": "01_ingest_qc",
+          "title": "Ingest and sequence/tree/VCF/community QC",
+          "client_offering": "Ingest and sequence/tree/VCF/community QC",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "01_ingest_qc"
+          ],
+          "packages": [
+            "ape",
+            "treeio",
+            "Biostrings",
+            "msa",
+            "DECIPHER",
+            "vcfR",
+            "vegan"
+          ],
+          "depends_on": [
+            "00_setup_params"
+          ],
+          "safe_to_remove": false,
+          "inputs": [
+            "tree.nwk",
+            "alignment.fasta",
+            "community.csv",
+            "optional VCF",
+            "metadata.csv"
+          ],
+          "outputs": [
+            "tree",
+            "aln",
+            "comm",
+            "vcf_obj",
+            "meta",
+            "results/tables/qc_summary.tsv"
+          ]
+        },
+        {
+          "id": "02_cohort_summary",
+          "title": "Cohort summary",
+          "client_offering": "Cohort summary",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "02_cohort_summary"
+          ],
+          "packages": [
+            "gtsummary"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "meta",
+            "group_col"
+          ],
+          "outputs": [
+            "results/tables/cohort_summary.tsv"
+          ]
+        },
+        {
+          "id": "03_phylogeny_tree_structure",
+          "title": "Phylogenetics and clustering",
+          "client_offering": "Phylogenetics and clustering",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "03_phylogeny_tree_structure"
+          ],
+          "packages": [
+            "ggtree",
+            "ggtreeExtra",
+            "phangorn",
+            "rhierbaps",
+            "tidytree",
+            "phytools"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "tree",
+            "optional aln",
+            "optional meta"
+          ],
+          "outputs": [
+            "results/figures/ggtree.*",
+            "results/tables/hierbaps_clusters.tsv"
+          ]
+        },
+        {
+          "id": "04_population_genetics",
+          "title": "Population genetics and structure",
+          "client_offering": "Population genetics and structure",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "04_population_genetics"
+          ],
+          "packages": [
+            "adegenet",
+            "poppr",
+            "hierfstat",
+            "pegas",
+            "vcfR"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "vcf_obj",
+            "meta"
+          ],
+          "outputs": [
+            "results/tables/fst_pairwise.tsv",
+            "results/figures/dapc.*"
+          ]
+        },
+        {
+          "id": "05_community_ecology_assembly",
+          "title": "Community ecology and assembly",
+          "client_offering": "Community ecology and assembly",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "05_community_ecology_assembly"
+          ],
+          "packages": [
+            "vegan",
+            "betapart",
+            "indicspecies",
+            "adespatial",
+            "picante",
+            "iCAMP",
+            "NST",
+            "hillR",
+            "permute"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "comm",
+            "optional tree",
+            "meta"
+          ],
+          "outputs": [
+            "results/tables/permanova_community.tsv",
+            "results/figures/nmds_community.*"
+          ]
+        },
+        {
+          "id": "06_optional_pangenome_synteny",
+          "title": "Pangenome and synteny",
+          "client_offering": "Pangenome and synteny",
+          "optional": true,
+          "param_toggle": "run_pangenome",
+          "chunks": [
+            "06_optional_pangenome_synteny"
+          ],
+          "packages": [
+            "micropan",
+            "gggenes",
+            "genoPlotR"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "gene_presence_absence.csv",
+            "optional gggenes CSV"
+          ],
+          "outputs": [
+            "results/tables/pangenome_sizes.tsv",
+            "results/figures/gggenes.*"
+          ]
+        },
+        {
+          "id": "07_optional_comparative_dating",
+          "title": "Dating and phylogenetic comparative methods",
+          "client_offering": "Dating and phylogenetic comparative methods",
+          "optional": true,
+          "param_toggle": "run_comparative",
+          "chunks": [
+            "07_optional_comparative_dating"
+          ],
+          "packages": [
+            "treedater",
+            "phytools",
+            "geiger",
+            "caper",
+            "phylolm",
+            "corHMM",
+            "Biostrings"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "tree",
+            "optional dates",
+            "trait columns"
+          ],
+          "outputs": [
+            "results/rds/treedater.rds",
+            "results/tables/phylolm.tsv"
+          ]
+        },
+        {
+          "id": "08_limitations_methods_session",
+          "title": "Methods, limitations, session",
+          "client_offering": "Methods, limitations, session",
+          "optional": false,
+          "param_toggle": null,
+          "chunks": [
+            "08_limitations_methods_session"
+          ],
+          "packages": [
+            "jsonlite"
+          ],
+          "depends_on": [
+            "00_setup_params"
+          ],
+          "safe_to_remove": false,
+          "inputs": [
+            "/opt/ttf/manifest.json"
+          ],
+          "outputs": [
+            "sessionInfo in HTML"
+          ]
+        }
+      ]
+    }
+  }
+}
