@@ -1,0 +1,13 @@
+.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
+.DS_Store
+*.tar.gz
+*.deb
+.quarto
+*_cache/
+*_files/
+.Rlib/
+local/
+tmp/

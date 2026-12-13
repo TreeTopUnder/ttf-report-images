@@ -1,0 +1,43 @@
+# r-report-chipseq — packages not already in r-report-core
+# One package per line. Comments and blank lines are ignored.
+# Format: name | bioc::PkgName | github::owner/repo
+
+# CRAN
+MAnorm2
+
+# Bioconductor — ranges, alignment, annotation genomes, QC, DA, motifs, viz
+bioc::GenomicRanges
+bioc::IRanges
+bioc::rtracklayer
+bioc::Rsamtools
+bioc::GenomicAlignments
+bioc::GenomicFeatures
+bioc::txdbmaker
+bioc::plyranges
+bioc::BSgenome
+bioc::BSgenome.Hsapiens.UCSC.hg38
+bioc::TxDb.Hsapiens.UCSC.hg38.knownGene
+bioc::org.Hs.eg.db
+bioc::ChIPQC
+bioc::soGGi
+bioc::profileplyr
+bioc::EnrichedHeatmap
+bioc::Repitools
+bioc::DiffBind
+bioc::csaw
+bioc::ChIPComp
+bioc::ChIPseeker
+bioc::ChIPpeakAnno
+bioc::annotatr
+bioc::rGREAT
+bioc::TFBSTools
+bioc::JASPAR2024
+bioc::motifmatchr
+bioc::universalmotif
+bioc::monaLisa
+bioc::memes
+bioc::chromVAR
+bioc::Gviz
+bioc::plotgardener
+bioc::karyoploteR
+bioc::ggbio

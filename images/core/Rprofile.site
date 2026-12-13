@@ -1,0 +1,17 @@
+# Appended by ttf-report-images. Posit Package Manager binary CRAN for Ubuntu 24.04 (noble).
+# Frozen to 2025-04-16 (last day of Bioconductor 3.20). PPM "latest" in 2026
+# advertises Deriv (>= 4.3) and gsl 2.1-9 which Require R >= 4.5, so pak cannot
+# solve rstatix -> car -> pbkrtest -> doBy -> Deriv on R 4.4.3.
+options(repos = c(CRAN = "https://packagemanager.posit.co/cran/__linux__/noble/2025-04-16"))
+options(HTTPUserAgent = sprintf(
+  "R/%s R (%s)",
+  getRversion(),
+  paste(getRversion(), R.version["platform"], R.version["arch"], R.version["os"])
+))
+local({
+  n <- suppressWarnings(parallel::detectCores())
+  if (is.null(n) || is.na(n) || n < 1) {
+    n <- 1L
+  }
+  options(Ncpus = n)
+})

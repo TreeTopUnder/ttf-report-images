@@ -1,0 +1,53 @@
+# r-report-microbiome — packages not already in r-report-core
+# One package per line. Comments and blank lines are ignored.
+# Format: name | bioc::PkgName | github::owner/repo
+
+# CRAN — ecology, composition, networks, ML
+vegan
+permute
+zCompositions
+compositions
+GUniFrac
+iNEXT
+ape
+ade4
+MicrobiomeStat
+corncob
+ggpicrust2
+igraph
+tidygraph
+ggraph
+tidymodels
+xgboost
+
+# Bioconductor — phyloseq / miaverse, DA, enrichment, trees
+bioc::phyloseq
+bioc::TreeSummarizedExperiment
+bioc::mia
+bioc::miaViz
+bioc::microbiome
+bioc::biomformat
+bioc::Biostrings
+bioc::decontam
+bioc::MMUPHin
+bioc::sva
+bioc::edgeR
+bioc::metagenomeSeq
+bioc::DirichletMultinomial
+bioc::ANCOMBC
+bioc::Maaslin2
+bioc::ALDEx2
+bioc::DESeq2
+bioc::limma
+bioc::lefser
+bioc::SIAMCAT
+bioc::mixOmics
+bioc::clusterProfiler
+bioc::enrichplot
+bioc::DOSE
+bioc::KEGGREST
+bioc::ggtree
+bioc::ggtreeExtra
+
+# GitHub (no-compile, r-universe/GitHub; see README for optional add-ons)
+github::david-barnett/microViz

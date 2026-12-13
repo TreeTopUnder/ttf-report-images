@@ -1,0 +1,7 @@
+# Optional GitHub add-ons for r-report-ecoevo.
+# Installed best-effort; failures do not fail the image build.
+#
+# Archived on CRAN — not in the default packages.txt:
+#   PopGenome  — archived 2022-11-22; omit (no maintained substitute)
+#   pagoo      — archived 2024-05-04; optional:
+# github::iferres/pagoo

@@ -1,0 +1,13 @@
+.git
+.github
+.gitignore
+.hadolint.yaml
+.DS_Store
+README.md
+LICENSE
+*.md
+local/
+tmp/
+**/.Rhistory
+**/.RData
+**/.quarto

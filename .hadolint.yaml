@@ -1,0 +1,5 @@
+ignored:
+  - DL3008 # apt versions float with the pinned Ubuntu base
+  - DL3006 # domain layers take CORE_IMAGE as a build-arg
+  - DL3013
+failure-threshold: warning
