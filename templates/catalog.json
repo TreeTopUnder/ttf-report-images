@@ -79,7 +79,7 @@
         "run_network": {
           "type": "boolean",
           "default": true,
-          "toggles": "07_cooccurrence_network"
+          "toggles": "07_cooccurrence_network, 07a_single_sample_network"
         },
         "run_ml": {
           "type": "boolean",
@@ -293,7 +293,8 @@
             "ANCOMBC",
             "Maaslin2",
             "ALDEx2",
-            "corncob"
+            "corncob",
+            "dar"
           ],
           "depends_on": [
             "00_setup_params",
@@ -337,6 +338,34 @@
           "outputs": [
             "results/tables/network_edges.tsv",
             "results/figures/cooccurrence_network.*"
+          ]
+        },
+        {
+          "id": "07a_single_sample_network",
+          "title": "Single-sample networks",
+          "client_offering": "Single-sample networks",
+          "optional": true,
+          "param_toggle": "run_network",
+          "chunks": [
+            "07a_single_sample_network"
+          ],
+          "packages": [
+            "MicroSSNet"
+          ],
+          "depends_on": [
+            "00_setup_params",
+            "01_ingest_qc"
+          ],
+          "safe_to_remove": true,
+          "inputs": [
+            "ps",
+            "meta",
+            "group_col",
+            "params$run_network"
+          ],
+          "outputs": [
+            "results/tables/ssn_node_weights.tsv",
+            "results/rds/ssn_sow.rds"
           ]
         },
         {
