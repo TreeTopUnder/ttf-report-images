@@ -1,0 +1,597 @@
+---
+title: "`r params$project_title`"
+author: "`r params$client_name`"
+date: "`r if (nzchar(params$analysis_date)) params$analysis_date else format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    df_print: paged
+    theme: flatly
+    number_sections: true
+    self_contained: true
+params:
+  project_title: "ChIP-Seq downstream analysis"
+  client_name: "Client"
+  analysis_date: ""
+  input_dir: ""
+  metadata_file: "metadata.csv"
+  group_col: "group"
+  contrast: "Treatment,Control"
+  covariates: ""
+  alpha: 0.05
+  genome: "hg38"
+  sample_id_col: "sample_id"
+  results_dir: "results"
+  run_motifs: true
+  run_tracks: true
+---
+
+<!--
+INPUT_OUTPUT_CONTRACT
+domain: chipseq
+image: ghcr.io/treetopunder/r-report-chipseq:latest
+upstream: nf-core/chipseq | MACS2 | SEACR | HMMRATAC | nf-core/atacseq
+sample_id_rule: metadata[[params$sample_id_col]] (else first column) must match BAM/peak file prefixes and DiffBind SampleID (case-sensitive).
+input_layout: |
+  <input_dir>/metadata.csv            sample_id, group; optional Condition, Replicate, Factor
+  <input_dir>/dba.rds                 serialised DiffBind DBA OR
+  <input_dir>/samplesheet.csv         DiffBind sheet: SampleID, Condition, bamReads, Peaks, PeakCaller
+  <input_dir>/*.bam[.bai]             alignments for ChIPQC / csaw / FRiP / profiles
+  <input_dir>/*.bed|*.narrowPeak      per-sample peaks
+  <input_dir>/*.bw|*.bigWig           optional signal tracks
+  genome: hg38 only in this image (BSgenome.Hsapiens.UCSC.hg38, TxDb.Hsapiens.UCSC.hg38.knownGene)
+outputs: |
+  report.html
+  results/tables/*.tsv
+  results/figures/*.png
+  results/figures/*.pdf
+  results/rds/*.rds
+-->
+
+## Input & Output Contract
+
+This template is a **superset**. BSA deletes any `SAFE_TO_REMOVE: yes` chunk (or sets `params$run_*` to `false`). Stay inside `r-report-core` + `r-report-chipseq`. **`clusterProfiler` is not in this image** — functional enrichment uses `rGREAT` (and gene tables from `ChIPseeker`).
+
+| Role | Path / columns |
+| --- | --- |
+| Image | `ghcr.io/treetopunder/r-report-chipseq:latest` |
+| Upstream | nf-core/chipseq (BWA + MACS2 `narrowPeak` + BigWig), SEACR, HMMRATAC |
+| Metadata / sheet | `metadata.csv` or DiffBind `samplesheet.csv` (`SampleID`, `Condition`, `bamReads`, `Peaks`) |
+| Peaks / BAM | `dba.rds` **or** peak BED/narrowPeak **or** BAM + peaks |
+| Genome | **hg38 only** in this image |
+| Outputs | `report.html`; `results/tables/*.tsv`; `results/figures/*.png`+`.pdf`; `results/rds/*.rds` |
+
+<!-- SECTION: 00_setup_params | OPTIONAL: false | CLIENT_OFFERING: Setup and parameters -->
+
+# Setup and parameters
+
+```{r 00_setup_params}
+# SECTION_ID: 00_setup_params
+# CLIENT_OFFERING: Setup and parameters
+# DEPENDS_ON: none
+# SAFE_TO_REMOVE: no
+# INPUTS: YAML params
+# OUTPUTS: results/{tables,figures,rds}/; helper functions ttf_*; contrast_levels
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(knitr)
+  library(jsonlite)
+  library(janitor)
+  library(gtsummary)
+  library(fs)
+})
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 8, fig.height = 5, dpi = 120)
+theme_set(theme_bw(base_size = 12))
+set.seed(1)
+
+ttf_nz <- function(x) is.character(x) && length(x) == 1L && !is.na(x) && nzchar(x)
+ttf_has_input_dir <- function() ttf_nz(params$input_dir) && dir.exists(params$input_dir)
+ttf_meta_path <- function() {
+  mf <- params$metadata_file
+  if (!ttf_nz(mf)) return(NA_character_)
+  if (file.exists(mf)) return(mf)
+  if (ttf_has_input_dir()) {
+    cand <- file.path(params$input_dir, mf)
+    if (file.exists(cand)) return(cand)
+  }
+  NA_character_
+}
+ttf_find <- function(names, recursive = TRUE) {
+  if (!ttf_has_input_dir()) return(NA_character_)
+  direct <- file.path(params$input_dir, names)
+  hit <- direct[file.exists(direct)]
+  if (length(hit)) return(hit[[1]])
+  found <- list.files(params$input_dir, pattern = paste0("^(", paste(gsub("\\.", "\\\\.", names), collapse = "|"), ")$"), recursive = recursive, full.names = TRUE, ignore.case = TRUE)
+  if (length(found)) found[[1]] else NA_character_
+}
+ttf_find_pattern <- function(pattern, recursive = TRUE) {
+  if (!ttf_has_input_dir()) return(character())
+  list.files(params$input_dir, pattern = pattern, recursive = recursive, full.names = TRUE)
+}
+ttf_read_table <- function(path) {
+  ext <- tolower(tools::file_ext(sub("\\.gz$", "", path)))
+  if (ext %in% c("xlsx", "xls")) janitor::clean_names(readxl::read_excel(path))
+  else if (ext == "rds") readRDS(path)
+  else if (ext == "parquet") janitor::clean_names(as.data.frame(arrow::read_parquet(path)))
+  else if (ext %in% c("tsv", "txt")) janitor::clean_names(read_tsv(path, show_col_types = FALSE))
+  else janitor::clean_names(read_csv(path, show_col_types = FALSE))
+}
+ttf_split_csv <- function(x) {
+  if (!ttf_nz(as.character(x)[1])) return(character())
+  trimws(unlist(strsplit(as.character(x)[1], ",", fixed = TRUE), use.names = FALSE))
+}
+ttf_contrast <- function(x) {
+  x <- as.character(x)[1]
+  if (grepl(",", x, fixed = TRUE)) parts <- ttf_split_csv(x)
+  else if (grepl("\\s+vs\\.?\\s+", x, ignore.case = TRUE)) parts <- trimws(unlist(strsplit(x, "\\s+vs\\.?\\s+", perl = TRUE), use.names = FALSE))
+  else parts <- trimws(unlist(strsplit(x, "-", fixed = TRUE), use.names = FALSE))
+  if (length(parts) != 2L) {
+    warning("Could not parse params$contrast=", x, call. = FALSE)
+    return(c(NA_character_, NA_character_))
+  }
+  parts
+}
+ttf_note <- function(...) knitr::asis_output(paste0("\n\n> ", paste0(..., collapse = ""), "\n\n"))
+ttf_ensure_results <- function() {
+  root <- if (ttf_nz(params$results_dir)) params$results_dir else "results"
+  fs::dir_create(file.path(root, c("tables", "figures", "rds")))
+  root
+}
+ttf_write_tbl <- function(x, name) {
+  path <- file.path(ttf_ensure_results(), "tables", paste0(name, ".tsv"))
+  utils::write.table(as.data.frame(x), path, sep = "\t", quote = FALSE, row.names = FALSE)
+  path
+}
+ttf_ggsave <- function(p, name, width = 8, height = 5) {
+  if (!inherits(p, "ggplot")) return(invisible(p))
+  root <- ttf_ensure_results()
+  ggplot2::ggsave(file.path(root, "figures", paste0(name, ".png")), p, width = width, height = height, dpi = 120)
+  ggplot2::ggsave(file.path(root, "figures", paste0(name, ".pdf")), p, width = width, height = height)
+  p
+}
+ttf_save_rds <- function(x, name) {
+  path <- file.path(ttf_ensure_results(), "rds", paste0(name, ".rds"))
+  saveRDS(x, path)
+  path
+}
+
+params$analysis_date <- if (ttf_nz(params$analysis_date)) params$analysis_date else format(Sys.Date(), "%Y-%m-%d")
+contrast_levels <- ttf_contrast(params$contrast)
+covariate_cols <- ttf_split_csv(params$covariates)
+group_col <- params$group_col
+results_root <- ttf_ensure_results()
+cat("Project: ", params$project_title, " | genome: ", params$genome, "\n", sep = "")
+if (!identical(params$genome, "hg38")) {
+  ttf_note("This image ships hg38 TxDb/BSgenome only. TODO(BSA): supply a custom TxDb for ", params$genome, ".")
+}
+```
+
+<!-- SECTION: 01_ingest_qc | OPTIONAL: false | CLIENT_OFFERING: Ingest, peak QC, FRiP -->
+
+# Ingest, peak QC, and FRiP
+
+DiffBind DBA, sample sheet, or peak BED + BAM. Width distributions, `ChIPQC` when BAM+peaks exist, FRiP via `Rsamtools`.
+
+```{r 01_ingest_qc}
+# SECTION_ID: 01_ingest_qc
+# CLIENT_OFFERING: Ingest, peak QC, FRiP
+# DEPENDS_ON: 00_setup_params
+# SAFE_TO_REMOVE: no
+# INPUTS: dba.rds | samplesheet.csv | *.bed/*.narrowPeak | *.bam; metadata.csv
+# OUTPUTS: dba_obj; peaks; meta; peak_list; bam_files; results/tables/peak_width_qc.tsv; results/rds/dba.rds
+library(DiffBind)
+library(GenomicRanges)
+library(rtracklayer)
+library(Rsamtools)
+library(ChIPQC)
+
+dba_obj <- NULL
+peaks <- NULL
+peak_list <- list()
+meta <- NULL
+bam_files <- character()
+
+if (!ttf_has_input_dir()) {
+  ttf_note("No `params$input_dir`. Expected dba.rds, DiffBind samplesheet, or peaks + BAM.")
+} else {
+  meta_hit <- ttf_meta_path()
+  if (ttf_nz(meta_hit)) {
+    meta <- as.data.frame(ttf_read_table(meta_hit))
+    id_col <- if (params$sample_id_col %in% names(meta)) params$sample_id_col else names(meta)[1]
+    rownames(meta) <- as.character(meta[[id_col]])
+  }
+  dba_hit <- ttf_find(c("dba.rds", "diffbind.rds", "dba_counts.rds"))
+  sheet_hit <- ttf_find(c("samplesheet.csv", "sample_sheet.csv", "dba_samples.csv"))
+  peak_files <- ttf_find_pattern("\\.(bed|narrowPeak|broadPeak)$")
+  bam_files <- ttf_find_pattern("\\.bam$")
+
+  if (ttf_nz(dba_hit)) {
+    dba_obj <- readRDS(dba_hit)
+  } else if (ttf_nz(sheet_hit)) {
+    dba_obj <- DiffBind::dba(sampleSheet = sheet_hit)
+    if (length(bam_files)) dba_obj <- DiffBind::dba.count(dba_obj)
+  } else if (length(peak_files)) {
+    peak_list <- lapply(peak_files, rtracklayer::import)
+    names(peak_list) <- tools::file_path_sans_ext(basename(peak_files))
+    peaks <- GenomicRanges::reduce(do.call(c, unname(peak_list)))
+    cat("Peak files: ", length(peak_files), " | merged peaks: ", length(peaks), "\n", sep = "")
+  } else {
+    ttf_note("No DiffBind object, sample sheet, or peak files.")
+  }
+
+  if (length(peak_list) || !is.null(peaks)) {
+    widths <- if (length(peak_list)) lapply(peak_list, GenomicRanges::width) else list(merged = GenomicRanges::width(peaks))
+    wdf <- do.call(rbind, lapply(names(widths), function(nm) data.frame(sample = nm, width = as.numeric(widths[[nm]]))))
+    ttf_write_tbl(wdf, "peak_width_qc")
+    p <- ggplot(wdf, aes(x = width, colour = sample)) + geom_density() + scale_x_log10() + labs(title = "Peak width")
+    print(ttf_ggsave(p, "peak_width"))
+  }
+
+  if (length(bam_files) && length(peak_files)) {
+    frip <- lapply(seq_along(bam_files), function(i) {
+      bam <- bam_files[[i]]
+      pref <- tools::file_path_sans_ext(basename(bam))
+      pf <- peak_files[grepl(pref, basename(peak_files), fixed = TRUE)]
+      if (!length(pf)) return(NULL)
+      gr <- rtracklayer::import(pf[[1]])
+      total <- Rsamtools::countBam(bam)$records
+      ov <- tryCatch(sum(Rsamtools::countBam(bam, param = Rsamtools::ScanBamParam(which = gr))$records), error = function(e) NA_real_)
+      data.frame(sample = pref, total_reads = total, frip = ov / max(total, 1), stringsAsFactors = FALSE)
+    })
+    frip <- do.call(rbind, Filter(Negate(is.null), frip))
+    if (!is.null(frip) && nrow(frip)) ttf_write_tbl(frip, "frip")
+    ttf_note("ChIPQC: TODO(BSA): ChIPQC::ChIPQC(samples, annotation = 'hg38') when the DiffBind samplesheet maps BAM+peaks.")
+    if (ttf_nz(sheet_hit)) {
+      qc <- tryCatch(ChIPQC::ChIPQC(sheet_hit, annotation = "hg38"), error = function(e) e)
+      if (!inherits(qc, "error")) {
+        ttf_save_rds(qc, "chipqc")
+        print(qc)
+      }
+    }
+  }
+
+  if (!is.null(dba_obj)) {
+    print(dba_obj)
+    ttf_save_rds(dba_obj, "dba")
+    if (is.null(meta) && !is.null(dba_obj$samples)) meta <- as.data.frame(dba_obj$samples)
+  }
+}
+```
+
+<!-- SECTION: 02_cohort_summary | OPTIONAL: false | CLIENT_OFFERING: Cohort summary -->
+
+# Cohort summary
+
+```{r 02_cohort_summary}
+# SECTION_ID: 02_cohort_summary
+# CLIENT_OFFERING: Cohort summary
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: meta; group_col
+# OUTPUTS: results/tables/cohort_summary.tsv
+if (is.null(meta) || !nrow(meta)) {
+  ttf_note("No sample metadata.")
+} else if (!group_col %in% names(meta) && !"condition" %in% names(meta)) {
+  ttf_note("`", group_col, "` not in metadata. DiffBind often uses Condition — set params$group_col.")
+} else {
+  by_col <- if (group_col %in% names(meta)) group_col else "condition"
+  tbl <- gtsummary::tbl_summary(meta, by = all_of(by_col), missing = "ifany") %>% gtsummary::add_overall() %>% gtsummary::add_n()
+  gtsummary::as_tibble(tbl) %>% ttf_write_tbl("cohort_summary")
+  tbl
+}
+```
+
+<!-- SECTION: 03_consensus_peaks_eda | OPTIONAL: false | CLIENT_OFFERING: Consensus peaks and occupancy EDA -->
+
+# Consensus peaks and occupancy EDA
+
+```{r 03_consensus_peaks_eda}
+# SECTION_ID: 03_consensus_peaks_eda
+# CLIENT_OFFERING: Consensus peaks and occupancy EDA
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: dba_obj
+# OUTPUTS: results/figures via DiffBind device copies; results/rds/dba_consensus.rds
+if (is.null(dba_obj)) {
+  ttf_note("Consensus EDA skipped — no DiffBind object.")
+} else {
+  print(DiffBind::dba.plotPCA(dba_obj, attributes = DBA_CONDITION, label = DBA_ID))
+  print(DiffBind::dba.plotHeatmap(dba_obj, correlations = TRUE))
+  cat("Binding matrix sites: ", tryCatch(nrow(dba_obj$binding), error = function(e) NA), "\n", sep = "")
+  ttf_save_rds(dba_obj, "dba_consensus")
+}
+```
+
+<!-- SECTION: 04_differential_binding | OPTIONAL: false | CLIENT_OFFERING: Differential binding -->
+
+# Differential binding
+
+`DiffBind` plus `csaw` windowed DA when BAM files exist, and `MAnorm2` when occupancy tables are present.
+
+```{r 04_differential_binding}
+# SECTION_ID: 04_differential_binding
+# CLIENT_OFFERING: Differential binding
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: dba_obj; optional BAM for csaw; optional occupancy table for MAnorm2
+# OUTPUTS: results/rds/diffbind_report.rds; peaks (GRanges); results/tables/csaw_windows.tsv
+library(csaw)
+library(MAnorm2)
+
+if (is.null(dba_obj)) {
+  ttf_note("Differential binding skipped — no DiffBind object with counts.")
+} else {
+  dba_obj <- DiffBind::dba.contrast(dba_obj, minMembers = 2, categories = DBA_CONDITION)
+  dba_obj <- DiffBind::dba.analyze(dba_obj, method = DBA_ALL_METHODS)
+  print(DiffBind::dba.show(dba_obj, bContrasts = TRUE))
+  db_report <- DiffBind::dba.report(dba_obj, th = params$alpha)
+  ttf_save_rds(db_report, "diffbind_report")
+  ttf_write_tbl(as.data.frame(db_report), "diffbind_report")
+  cat("Differential sites at FDR ", params$alpha, ": ", length(db_report), "\n", sep = "")
+  print(DiffBind::dba.plotMA(dba_obj, th = params$alpha))
+  print(DiffBind::dba.plotVolcano(dba_obj, th = params$alpha))
+  peaks <- db_report
+}
+
+if (length(bam_files) >= 2L) {
+  param <- csaw::readParam(minq = 20)
+  win <- tryCatch(csaw::windowCounts(bam_files, ext = 200, width = 150, param = param), error = function(e) e)
+  if (!inherits(win, "error")) {
+    ttf_save_rds(win, "csaw_windows")
+    ttf_note("csaw windowCounts saved. TODO(BSA): filterWindows + normOffsets + glmQLFit with the client design.")
+  }
+} else {
+  ttf_note("csaw skipped — need >= 2 BAM files.")
+}
+
+man_hit <- ttf_find(c("manorm2_occupancy.tsv", "occupancy.tsv"))
+if (ttf_nz(man_hit)) {
+  occ <- ttf_read_table(man_hit)
+  ttf_write_tbl(occ, "manorm2_occupancy_input")
+  ttf_note("MAnorm2 occupancy table found. TODO(BSA): MAnorm2::MAnorm() / bioCond + normBioCond + diffTest.")
+} else {
+  ttf_note("No MAnorm2 occupancy table (`manorm2_occupancy.tsv`).")
+}
+```
+
+<!-- SECTION: 05_signal_heatmaps_metagene | OPTIONAL: false | CLIENT_OFFERING: Signal heatmaps and metagene profiles -->
+
+# Signal heatmaps and metagene profiles
+
+`EnrichedHeatmap` / `soGGi` / `profileplyr` around TSS and peak centres. Needs BigWig or BAM.
+
+```{r 05_signal_heatmaps_metagene}
+# SECTION_ID: 05_signal_heatmaps_metagene
+# CLIENT_OFFERING: Signal heatmaps and metagene profiles
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: peaks or dba_obj; BigWig or BAM; hg38 TxDb
+# OUTPUTS: results/figures/enrichedheatmap.png; results/rds/profile_matrix.rds
+library(EnrichedHeatmap)
+library(soGGi)
+library(profileplyr)
+library(TxDb.Hsapiens.UCSC.hg38.knownGene)
+library(GenomicFeatures)
+
+ann_gr <- peaks
+if (is.null(ann_gr) && !is.null(dba_obj)) {
+  ann_gr <- tryCatch(DiffBind::dba.peakset(dba_obj, bRetrieve = TRUE), error = function(e) NULL)
+}
+if (is.null(ann_gr) || !length(ann_gr)) {
+  ttf_note("Signal profiles skipped — no peak GRanges.")
+} else {
+  txdb <- TxDb.Hsapiens.UCSC.hg38.knownGene
+  tss <- GenomicFeatures::promoters(GenomicFeatures::genes(txdb), upstream = 1, downstream = 1)
+  bw <- ttf_find_pattern("\\.(bw|bigWig)$")
+  if (length(bw)) {
+    mat <- EnrichedHeatmap::normalizeToMatrix(rtracklayer::import(bw[[1]], as = "RleList"), tss, value_column = "score", extend = 3000, mean_mode = "w0", w = 50)
+    ttf_save_rds(mat, "profile_matrix")
+    grDevices::png(file.path(results_root, "figures", "enrichedheatmap.png"), width = 6, height = 8, units = "in", res = 120)
+    print(EnrichedHeatmap::EnrichedHeatmap(mat, name = basename(bw[[1]])))
+    grDevices::dev.off()
+  } else if (length(bam_files)) {
+    ttf_note("soGGi::regionPlot / profileplyr::BamBigwig_to_chipProfile: TODO(BSA): pass BAM + peak GRanges for metagene plots when BigWig is absent.")
+    print(soGGi::regionPlot)
+  } else {
+    ttf_note("No BigWig or BAM — cannot build signal heatmaps.")
+  }
+}
+```
+
+<!-- SECTION: 06_peak_annotation_genomic_dist | OPTIONAL: false | CLIENT_OFFERING: Peak annotation and genomic distribution -->
+
+# Peak annotation and genomic distribution
+
+`ChIPseeker`, `ChIPpeakAnno`, and `annotatr` against hg38.
+
+```{r 06_peak_annotation_genomic_dist}
+# SECTION_ID: 06_peak_annotation_genomic_dist
+# CLIENT_OFFERING: Peak annotation and genomic distribution
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: peaks / dba_obj GRanges
+# OUTPUTS: results/tables/chipseeker_annotation.tsv; results/figures/chipseeker_annobar.*; peak_ann
+library(ChIPseeker)
+library(ChIPpeakAnno)
+library(annotatr)
+library(TxDb.Hsapiens.UCSC.hg38.knownGene)
+library(org.Hs.eg.db)
+
+ann_gr <- peaks
+if (is.null(ann_gr) && !is.null(dba_obj)) {
+  ann_gr <- tryCatch(DiffBind::dba.peakset(dba_obj, bRetrieve = TRUE), error = function(e) NULL)
+}
+if (is.null(ann_gr) || !length(ann_gr)) {
+  ttf_note("Peak annotation skipped — no GRanges.")
+  peak_ann <- NULL
+} else {
+  txdb <- TxDb.Hsapiens.UCSC.hg38.knownGene
+  peak_ann <- ChIPseeker::annotatePeak(ann_gr, TxDb = txdb, annoDb = "org.Hs.eg.db", tssRegion = c(-3000, 3000))
+  ttf_write_tbl(as.data.frame(peak_ann), "chipseeker_annotation")
+  print(peak_ann)
+  print(ChIPseeker::plotAnnoBar(peak_ann))
+  print(ChIPseeker::plotDistToTSS(peak_ann))
+  ttf_note("ChIPpeakAnno::annotatePeakInBatch and annotatr::build_annotations('hg38', c('hg38_genes_promoters','hg38_cpgs')) are available for a second annotation pass.")
+}
+```
+
+<!-- SECTION: 07_functional_enrichment | OPTIONAL: false | CLIENT_OFFERING: Functional enrichment -->
+
+# Functional enrichment
+
+`rGREAT` GO BP on peak regions. This image does **not** list `clusterProfiler`; do not add it. Gene lists from `ChIPseeker` can be exported for an external ORA if the client offering requires it.
+
+```{r 07_functional_enrichment}
+# SECTION_ID: 07_functional_enrichment
+# CLIENT_OFFERING: Functional enrichment
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: ann_gr / peaks GRanges (hg38, chr-prefixed)
+# OUTPUTS: results/tables/rgreat_go_bp.tsv
+library(rGREAT)
+
+gr <- if (exists("ann_gr") && !is.null(ann_gr) && length(ann_gr)) ann_gr else peaks
+if (is.null(gr) || !length(gr)) {
+  ttf_note("GREAT skipped — no peak GRanges.")
+} else {
+  great_res <- tryCatch(rGREAT::great(gr, "GO:BP", "RefSeq:Hs"), error = function(e) e)
+  if (inherits(great_res, "error")) {
+    ttf_note("rGREAT failed: ", conditionMessage(great_res), ". Confirm UCSC hg38 (chr-prefixed) coordinates.")
+  } else {
+    et <- as.data.frame(rGREAT::getEnrichmentTable(great_res))
+    ttf_write_tbl(et, "rgreat_go_bp")
+    print(head(et, 20))
+    print(rGREAT::plotRegionGeneAssociations(great_res))
+  }
+}
+```
+
+<!-- SECTION: 08_optional_motif_enrichment | OPTIONAL: true | CLIENT_OFFERING: Motif enrichment and chromatin variability -->
+
+# Motif enrichment and chromatin variability
+
+Toggled with `params$run_motifs`. JASPAR 2024 + `motifmatchr` + `monaLisa`; `chromVAR` deviations when a peak-by-sample count matrix exists. MEME Suite CLI is **not** bundled (`memes` would need it).
+
+```{r 08_optional_motif_enrichment}
+# SECTION_ID: 08_optional_motif_enrichment
+# CLIENT_OFFERING: Motif enrichment and chromatin variability
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: peak GRanges; BSgenome hg38; optional count matrix for chromVAR; params$run_motifs
+# OUTPUTS: results/tables/motif_hit_rate.tsv; results/rds/motifmatch.rds
+if (!isTRUE(params$run_motifs)) {
+  ttf_note("Motif enrichment is off (`params$run_motifs = FALSE`).")
+} else {
+  gr <- if (exists("ann_gr") && !is.null(ann_gr) && length(ann_gr)) ann_gr else peaks
+  if (is.null(gr) || !length(gr)) {
+    ttf_note("Motifs skipped — no peak GRanges.")
+  } else {
+    library(TFBSTools)
+    library(JASPAR2024)
+    library(motifmatchr)
+    library(BSgenome.Hsapiens.UCSC.hg38)
+    library(monaLisa)
+    library(chromVAR)
+    seqs <- BSgenome::getSeq(BSgenome.Hsapiens.UCSC.hg38, GenomicRanges::resize(gr, width = 200, fix = "center"))
+    opts <- list(species = 9606, collection = "CORE")
+    pfm <- tryCatch(TFBSTools::getMatrixSet(JASPAR2024(), opts), error = function(e) TFBSTools::getMatrixSet(JASPAR2024::JASPAR2024(), opts))
+    mm <- motifmatchr::matchMotifs(pfm, seqs, out = "scores")
+    ttf_save_rds(mm, "motifmatch")
+    scores <- motifmatchr::motifScores(mm)
+    hit_rate <- Matrix::colMeans(scores > 0)
+    ttf_write_tbl(data.frame(motif = names(hit_rate), hit_rate = as.numeric(hit_rate)), "motif_hit_rate")
+    print(head(sort(hit_rate, decreasing = TRUE), 20))
+    ttf_note("TODO(BSA): monaLisa::calcBinnedMotifEnrR(seqs, bins) vs a GC-matched background; chromVAR::computeDeviations when peak-by-sample counts exist (DiffBind binding matrix).")
+    if (!is.null(dba_obj) && !is.null(dba_obj$binding)) {
+      ttf_note("DiffBind binding matrix present — map it to a RangedSummarizedExperiment and run chromVAR::computeDeviations.")
+    }
+  }
+}
+```
+
+<!-- SECTION: 09_optional_tracks | OPTIONAL: true | CLIENT_OFFERING: Locus genome tracks -->
+
+# Locus genome tracks
+
+Toggled with `params$run_tracks`. `Gviz`, `plotgardener`, and `karyoploteR` around the top differential site.
+
+```{r 09_optional_tracks}
+# SECTION_ID: 09_optional_tracks
+# CLIENT_OFFERING: Locus genome tracks
+# DEPENDS_ON: 00_setup_params, 01_ingest_qc
+# SAFE_TO_REMOVE: yes
+# INPUTS: peak GRanges; optional BigWig; hg38 TxDb; params$run_tracks
+# OUTPUTS: results/figures/gviz_locus.png; results/figures/karyoplote.png
+if (!isTRUE(params$run_tracks)) {
+  ttf_note("Genome tracks are off (`params$run_tracks = FALSE`).")
+} else {
+  gr <- if (exists("ann_gr") && !is.null(ann_gr) && length(ann_gr)) ann_gr else peaks
+  if (is.null(gr) || !length(gr)) {
+    ttf_note("Tracks skipped — no peak GRanges.")
+  } else {
+    library(Gviz)
+    library(plotgardener)
+    library(karyoploteR)
+    library(TxDb.Hsapiens.UCSC.hg38.knownGene)
+    top <- gr[1]
+    chr <- as.character(GenomicRanges::seqnames(top))[1]
+    loc <- GenomicRanges::resize(top, width = 50000, fix = "center")
+    itrack <- Gviz::IdeogramTrack(genome = "hg38", chromosome = chr)
+    gtrack <- Gviz::GenomeAxisTrack()
+    atrack <- Gviz::GeneRegionTrack(TxDb.Hsapiens.UCSC.hg38.knownGene, chromosome = chr, start = start(loc), end = end(loc), name = "Genes")
+    ptrack <- Gviz::AnnotationTrack(gr, chromosome = chr, name = "Peaks")
+    bw <- ttf_find_pattern("\\.(bw|bigWig)$")
+    extra <- list()
+    if (length(bw)) extra <- lapply(head(bw, 2), function(f) Gviz::DataTrack(range = f, genome = "hg38", chromosome = chr, name = basename(f)))
+    grDevices::png(file.path(results_root, "figures", "gviz_locus.png"), width = 10, height = 6, units = "in", res = 120)
+    Gviz::plotTracks(c(list(itrack, gtrack, atrack, ptrack), extra), from = start(loc), to = end(loc))
+    grDevices::dev.off()
+    grDevices::png(file.path(results_root, "figures", "karyoplote.png"), width = 8, height = 3, units = "in", res = 120)
+    kp <- karyoploteR::plotKaryotype(genome = "hg38", chromosomes = chr)
+    karyoploteR::kpPlotRegions(kp, data = gr)
+    grDevices::dev.off()
+    ttf_note("plotgardener::pageCreate / plotGenes / plotSignal: TODO(BSA): compose a multi-track page for the client locus list.")
+  }
+}
+```
+
+<!-- SECTION: 10_limitations_methods_session | OPTIONAL: false | CLIENT_OFFERING: Methods, limitations, session -->
+
+# Methods, limitations, and session
+
+## Methods (edit for the client report)
+
+- **QC:** peak width, FRiP, optional ChIPQC.
+- **DA:** DiffBind; csaw/MAnorm2 when BAM/occupancy exist.
+- **Profiles:** EnrichedHeatmap around TSS when BigWig is present.
+- **Annotation:** ChIPseeker + hg38 TxDb / org.Hs.eg.db; ChIPpeakAnno / annotatr available.
+- **Enrichment:** rGREAT GO BP (not clusterProfiler — not in this image).
+- **Optional:** JASPAR2024 motifs, chromVAR, Gviz/plotgardener/karyoploteR tracks.
+- **TODO(BSA):** peak caller, control type (input vs IgG), and whether IDR was used.
+
+## Limitations
+
+- Only hg38 sequence/TxDb are installed.
+- GREAT uses linear distance, not 3D loops.
+- Motif scanning is match-based; MEME CLI is not bundled.
+- Tracks without BigWig show peaks and genes only.
+
+```{r 10_limitations_methods_session}
+# SECTION_ID: 10_limitations_methods_session
+# CLIENT_OFFERING: Methods, limitations, session
+# DEPENDS_ON: 00_setup_params
+# SAFE_TO_REMOVE: no
+# INPUTS: /opt/ttf/manifest.json
+# OUTPUTS: sessionInfo in HTML
+manifest_path <- "/opt/ttf/manifest.json"
+if (file.exists(manifest_path)) {
+  man <- jsonlite::fromJSON(manifest_path, simplifyVector = TRUE)
+  cat("Image: ", man$image, "\nR: ", man$r_version, " | Bioconductor: ", man$bioconductor_version, "\n", sep = "")
+  cat("Installed packages in manifest: ", length(man$packages), "\n", sep = "")
+} else {
+  ttf_note("No `/opt/ttf/manifest.json` (not running inside a TTF report image).")
+}
+sessionInfo()
+```
