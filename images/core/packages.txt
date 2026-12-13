@@ -17,6 +17,8 @@ fs
 R.utils
 
 # Core stats & models
+# nlme, mgcv, survival, and cluster are R Recommended (already in rocker/r-ver);
+# they are still listed so the layer request matches the published set.
 lme4
 lmerTest
 nlme

@@ -67,8 +67,9 @@ images/core          ghcr.io/treetopunder/r-report-core
         └── images/ecoevo
 ```
 
-- CRAN installs go through [Posit Package Manager](https://packagemanager.posit.co/cran/__linux__/noble/latest) binary packages (`Rprofile.site` + `HTTPUserAgent`).
+- CRAN installs go through [Posit Package Manager](https://packagemanager.posit.co/cran/__linux__/noble/2025-04-16) **binary** packages (`Rprofile.site` + `HTTPUserAgent`). The date is the last day of Bioconductor 3.20; PPM `latest` in 2026 has packages (`Deriv` ≥ 4.3, `gsl` 2.1-9) that require R ≥ 4.5 and cannot be solved on R 4.4.3.
 - Bioconductor is pinned to **3.20** (the R 4.4 release line) via `BiocManager` + `pak`.
+- `pak` installs **hard** dependencies only (`Depends` / `Imports` / `LinkingTo`). `dependencies = TRUE` also pulls Suggests and fails on R 4.4.
 - Shared installer: `scripts/install_packages.R` (fails if any `packages.txt` entry is missing from `installed.packages()`).
 - Shared smoke test: `scripts/smoke_test.R` (core also renders `scripts/smoke.qmd` to HTML and PDF).
 

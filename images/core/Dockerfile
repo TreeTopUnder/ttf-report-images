@@ -13,11 +13,14 @@ ARG QUARTO_VERSION=1.6.43
 # sha256 of quarto-1.6.43-linux-amd64.deb
 ARG QUARTO_SHA256=cd3a19005604e9c75130d77c885634aa12178dcf043a66cdc91cc0d045b2dd3c
 ARG BIOC_VERSION=3.20
+# Last day of Bioconductor 3.20; see Rprofile.site for why this is not "latest".
+ARG CRAN_SNAPSHOT=2025-04-16
 
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Etc/UTC \
     TTF_IMAGE_NAME=r-report-core \
     R_BIOC_VERSION=${BIOC_VERSION} \
+    CRAN_SNAPSHOT=${CRAN_SNAPSHOT} \
     PKG_SYSREQS=true \
     TINYTEX_DIR=/opt/TinyTeX \
     PATH="/opt/TinyTeX/bin/current:/opt/TinyTeX/bin/x86_64-linux:/opt/TinyTeX/bin/aarch64-linux:${PATH}"
@@ -92,7 +95,7 @@ RUN curl -fsSL -o /tmp/quarto.deb \
  && rm -rf /var/lib/apt/lists/* \
  && quarto --version
 
-# PPM binary CRAN on Ubuntu 24.04 (noble) + pak + Bioconductor 3.20.
+# PPM binary CRAN on Ubuntu 24.04 (noble), frozen to CRAN_SNAPSHOT, + pak + Bioc 3.20.
 COPY images/core/Rprofile.site /tmp/ttf-Rprofile.site
 RUN cat /tmp/ttf-Rprofile.site >> /usr/local/lib/R/etc/Rprofile.site \
  && rm /tmp/ttf-Rprofile.site \
