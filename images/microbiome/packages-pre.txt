@@ -1,0 +1,9 @@
+# r-report-microbiome — packages installed in their own pak pass before
+# packages.txt. Use this when a later required package NAMESPACE-imports a
+# dependency that its DESCRIPTION only Suggests, so pak will not order them.
+# Same spec format as packages.txt. Missing entries fail the image.
+#
+# MicroSSNet NAMESPACE importFrom(SpiecEasi, …) is a load-time dep even
+# though MicroSSNet lists SpiecEasi under Suggests. Pin the latest tag that
+# solves on R 4.4.3 / PPM 2025-04-16 / Bioc 3.20 (not HEAD).
+github::zdk123/SpiecEasi@v1.1.1

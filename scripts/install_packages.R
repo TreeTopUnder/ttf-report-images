@@ -1,11 +1,15 @@
 #!/usr/bin/env Rscript
 # Install R packages from a layer packages.txt (and optional GitHub list).
+# An optional packages-pre.txt is installed in its own pak pass first so a
+# later required package cannot race a load-time import that is only listed
+# under Suggests (MicroSSNet -> SpiecEasi).
 # Fails fast if any requested (non-optional) package is missing afterwards.
 # Writes /opt/ttf/manifest.json and /opt/ttf/manifest.txt.
 
 parse_cli <- function(args) {
   out <- list(
     packages = "/opt/ttf/packages.txt",
+    pre = "/opt/ttf/packages-pre.txt",
     optional = "/opt/ttf/packages-github.txt",
     image = Sys.getenv("TTF_IMAGE_NAME", unset = "r-report"),
     manifest_dir = "/opt/ttf"
@@ -22,6 +26,8 @@ parse_cli <- function(args) {
     val <- args[[i + 1L]]
     if (key == "--packages") {
       out$packages <- val
+    } else if (key == "--pre") {
+      out$pre <- val
     } else if (key == "--optional") {
       out$optional <- val
     } else if (key == "--image") {
@@ -240,9 +246,24 @@ main <- function(args = commandArgs(trailingOnly = TRUE)) {
     stop("pak must be installed before running install_packages.R", call. = FALSE)
   }
 
+  pre <- read_package_file(cfg$pre, optional = TRUE)
   required <- read_package_file(cfg$packages, optional = FALSE)
   optional <- read_package_file(cfg$optional, optional = TRUE)
 
+  rec_names <- function(recs) {
+    if (!length(recs)) {
+      return(character())
+    }
+    vapply(recs, `[[`, character(1), "name")
+  }
+  overlap <- intersect(rec_names(pre), rec_names(required))
+  if (length(overlap)) {
+    stop("Package names duplicated between --pre and --packages: ",
+         paste(overlap, collapse = ", "), call. = FALSE)
+  }
+
+  install_specs(pre, "pre-required")
+  assert_installed(pre)
   install_specs(required, "required")
   assert_installed(required)
 

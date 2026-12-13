@@ -45,7 +45,7 @@ Templates **knit without client data**: missing `input_dir` prints a skip note i
 
 ## BSA — customize to the sold scope
 
-**Superset, prune-don’t-invent.** Every standard offering for the domain is already a labeled chunk. Delete or toggle off what the client did not buy; do not add packages outside `images/core/packages.txt` + `images/<domain>/packages.txt`. Optional GitHub specs in `packages-github.txt` are not required.
+**Superset, prune-don’t-invent.** Every standard offering for the domain is already a labeled chunk. Delete or toggle off what the client did not buy; do not add packages outside `images/core/packages.txt` + `images/<domain>/packages.txt` + optional `images/<domain>/packages-pre.txt`. Optional GitHub specs in `packages-github.txt` are not required.
 
 1. **Params (YAML header)** — set `project_title`, `client_name`, `analysis_date`, `input_dir`, `metadata_file`, `group_col`, `contrast` (`case,control`), `covariates`, `alpha`, plus domain fields (`organism`, `tax_rank`, `genome`, …). Boolean `params$run_*` flags turn optional sections off without deleting them.
 
