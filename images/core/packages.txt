@@ -78,3 +78,9 @@ rmarkdown
 quarto
 targets
 tinytex
+# Git-backed literate websites. Direct Imports that are not already a
+# requested core package are listed so the layer request matches install.
+workflowr
+git2r
+getPass
+whisker

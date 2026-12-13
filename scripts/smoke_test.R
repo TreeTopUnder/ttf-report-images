@@ -103,7 +103,8 @@ read_manifest <- function(path) {
 KEY_LOAD <- list(
   `r-report-core` = c(
     "tidyverse", "ggplot2", "knitr", "rmarkdown", "quarto",
-    "lme4", "glmnet", "gt", "ComplexHeatmap", "targets"
+    "lme4", "glmnet", "gt", "ComplexHeatmap", "targets",
+    "workflowr", "git2r"
   ),
   `r-report-microbiome` = c(
     "phyloseq", "vegan", "mia", "DESeq2", "ggtree", "tidygraph",

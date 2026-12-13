@@ -28,8 +28,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # System libraries needed for CRAN/Bioc binary + source builds (curl, xml, fonts,
-# spatial, hdf5, cairo, etc.). pandoc is also provided by Quarto; the distro
-# package covers rmarkdown::render outside Quarto.
+# spatial, hdf5, cairo, git2r/libgit2, etc.). pandoc is also provided by Quarto;
+# the distro package covers rmarkdown::render outside Quarto.
+# git2r SystemRequirements: libgit2 (>= 1.0) plus libssh2 and openssl headers
+# and libraries. Keep the runtime .so packages alongside the -dev headers.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates \
@@ -68,6 +70,11 @@ RUN apt-get update \
       libgeos-dev \
       libproj-dev \
       libgit2-dev \
+      libgit2-1.7 \
+      libssh2-1-dev \
+      libssh2-1 \
+      libhttp-parser-dev \
+      libhttp-parser2.9 \
       libicu-dev \
       libsodium-dev \
       libv8-dev \
