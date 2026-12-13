@@ -110,10 +110,10 @@ The Bioconductor `memes` package is in the ChIP-Seq image; the MEME Suite **CLI*
 | --- | --- | --- | --- |
 | Push to `main` | yes | yes | yes (`sha-…`, `latest`) |
 | Tag `v*` | yes | yes | yes (`sha-…`, tag name) |
-| Pull request to `main` | yes (no push) | domains whose `images/<domain>/` files changed; all domains if labelled `build-domains` | no |
+| Pull request to `main` | only if `images/core/` changed (no push) | domains whose `images/<domain>/` files changed; all domains if labelled `build-domains`. Layers on published `r-report-core:latest`. | no |
 | `workflow_dispatch` | `build_core` input (default true) | `domains` input (default `all`) | yes |
 
-On a pull request, a domain job also runs when that domain’s files under `images/<domain>/` change (this is how a package pin is tested without the `build-domains` label). Changes to `images/core/` or the shared installer / smoke test rebuild every domain. Adding the `build-domains` label rebuilds all domains as well (`labeled` retriggers the workflow).
+On a pull request, a domain job also runs when that domain’s files under `images/<domain>/` change (this is how a package pin is tested without the `build-domains` label). Domain layers `FROM` the published `ghcr.io/treetopunder/r-report-core:latest` — a docker-load’d local core is not visible to buildx’s default `docker-container` driver. Changes to `images/core/` rebuild core in CI (no push) and also rebuild every domain. Adding the `build-domains` label rebuilds all domains (`labeled` retriggers the workflow).
 
 Actions → **Build images** → **Run workflow**:
 
