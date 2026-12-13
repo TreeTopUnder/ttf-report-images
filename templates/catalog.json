@@ -350,6 +350,7 @@
             "07a_single_sample_network"
           ],
           "packages": [
+            "SpiecEasi",
             "MicroSSNet"
           ],
           "depends_on": [

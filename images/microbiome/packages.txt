@@ -55,7 +55,11 @@ bioc::ggtreeExtra
 # Unpinned HEAD (0.13.0+) requires ggplot2 >= 4.0.0, vegan >= 2.7.0, and
 # ggiraph >= 0.9.1, which pak cannot solve with upgrade = FALSE on that pin.
 github::david-barnett/microViz@0.12.7
+# MicroSSNet NAMESPACE importFrom(SpiecEasi, …) makes this a load-time dep
+# even though MicroSSNet lists it under Suggests. Pin the latest tag that
+# solves on R 4.4.3 / PPM 2025-04-16 / Bioc 3.20 (not HEAD).
+github::zdk123/SpiecEasi@v1.1.1
 # GitHub-only; no tags/releases (DESCRIPTION Version 0.0.0.9000). Pin a SHA
 # so the required pak solve stays on PPM 2025-04-16 / Bioc 3.20.
-# Suggests SpiecEasi and lionessR are not installed (dependencies = NA).
+# Suggests lionessR is not installed (dependencies = NA).
 github::TangZecheng622/MicroSSNet@ace2b059123e7c358e38eceb4dc9ff8c9fd67a1c
