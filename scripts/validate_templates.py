@@ -119,7 +119,9 @@ def parse_packages_txt(path: Path, errors: Errors) -> set[str]:
 def allowed_packages(domain: str, errors: Errors) -> set[str]:
     core = parse_packages_txt(ROOT / "images" / "core" / "packages.txt", errors)
     extra = parse_packages_txt(ROOT / "images" / domain / "packages.txt", errors)
-    return core | extra | BASE_R | RECOMMENDED_R
+    pre_path = ROOT / "images" / domain / "packages-pre.txt"
+    pre = parse_packages_txt(pre_path, errors) if pre_path.is_file() else set()
+    return core | extra | pre | BASE_R | RECOMMENDED_R
 
 
 def split_frontmatter(text: str) -> tuple[str, str]:
@@ -367,7 +369,9 @@ def check_domain(domain: str, spec: dict, errors: Errors) -> None:
             errors.add(f"{rel} chunk {sid}: undeclared packages {unknown}")
         for pkg in sec.get("packages") or []:
             if pkg not in allowed:
-                errors.add(f"{domain} section {sid}: catalog package {pkg} not in core+{domain} packages.txt")
+                errors.add(
+                    f"{domain} section {sid}: catalog package {pkg} not in core+{domain} packages.txt/packages-pre.txt"
+                )
 
     for sid, deps in graph.items():
         for d in deps:

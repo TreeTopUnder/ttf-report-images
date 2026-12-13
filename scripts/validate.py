@@ -128,21 +128,42 @@ def check_layers(errors: Errors) -> None:
         recs = core if layer == "core" else parse_packages(pkg_path, errors)
         gh_path = ROOT / "images" / layer / "packages-github.txt"
         parse_packages(gh_path, errors)
+        pre_path = ROOT / "images" / layer / "packages-pre.txt"
+        pre_recs: list[dict[str, str]] = []
+        if pre_path.is_file():
+            pre_recs = parse_packages(pre_path, errors)
         df = ROOT / "images" / layer / "Dockerfile"
         if not df.is_file():
             errors.add(f"missing {df.relative_to(ROOT)}")
             continue
         text = df.read_text(encoding="utf-8")
+        rec_names = {r["name"] for r in recs}
+        pre_names = {r["name"] for r in pre_recs}
+        if pre_recs:
+            overlap_pre = sorted(pre_names & rec_names)
+            if overlap_pre:
+                errors.add(
+                    f"{pre_path.relative_to(ROOT)}: duplicates packages.txt: {', '.join(overlap_pre)}"
+                )
+            if "packages-pre.txt" not in text:
+                errors.add(
+                    f"{df.relative_to(ROOT)}: packages-pre.txt exists but Dockerfile does not COPY it"
+                )
         if layer == "core":
             if "FROM rocker/r-ver:4.4.3" not in text:
                 errors.add(f"{df.relative_to(ROOT)}: expected FROM rocker/r-ver:4.4.3")
         else:
             if "ARG CORE_IMAGE=" not in text or "FROM ${CORE_IMAGE}" not in text:
                 errors.add(f"{df.relative_to(ROOT)}: expected FROM ${{CORE_IMAGE}}")
-            overlap = sorted({r["name"] for r in recs} & core_names)
+            overlap = sorted(rec_names & core_names)
             if overlap:
                 errors.add(
                     f"{pkg_path.relative_to(ROOT)}: duplicates core packages: {', '.join(overlap)}"
+                )
+            overlap_pre_core = sorted(pre_names & core_names)
+            if overlap_pre_core:
+                errors.add(
+                    f"{pre_path.relative_to(ROOT)}: duplicates core packages: {', '.join(overlap_pre_core)}"
                 )
         if "org.opencontainers.image.source=\"https://github.com/TreeTopUnder/ttf-report-images\"" not in text:
             errors.add(f"{df.relative_to(ROOT)}: missing OCI source label")

@@ -70,7 +70,7 @@ images/core          ghcr.io/treetopunder/r-report-core
 - CRAN installs go through [Posit Package Manager](https://packagemanager.posit.co/cran/__linux__/noble/2025-04-16) **binary** packages (`Rprofile.site` + `HTTPUserAgent`). The date is the last day of Bioconductor 3.20; PPM `latest` in 2026 has packages (`Deriv` ≥ 4.3, `gsl` 2.1-9) that require R ≥ 4.5 and cannot be solved on R 4.4.3.
 - Bioconductor is pinned to **3.20** (the R 4.4 release line) via `BiocManager` + `pak`.
 - `pak` installs **hard** dependencies only (`Depends` / `Imports` / `LinkingTo`). `dependencies = TRUE` also pulls Suggests and fails on R 4.4.
-- Shared installer: `scripts/install_packages.R` (fails if any `packages.txt` entry is missing from `installed.packages()`).
+- Shared installer: `scripts/install_packages.R` (fails if any `packages-pre.txt` or `packages.txt` entry is missing from `installed.packages()`). An optional `packages-pre.txt` is installed in its own `pak` pass first so a later required package cannot race a load-time import that is only listed under Suggests.
 - Shared smoke test: `scripts/smoke_test.R` (core also renders `scripts/smoke.qmd` to HTML and PDF).
 
 Package lists are comment-friendly, one spec per line:
@@ -82,7 +82,7 @@ Package lists are comment-friendly, one spec per line:
 | `github::owner/repo` | GitHub (optional / explicit) |
 | `github::owner/repo@tag` | GitHub, pinned to a tag / SHA |
 
-Domain `packages.txt` files are non-redundant with core. Optional GitHub add-ons live in `images/<domain>/packages-github.txt` and are installed best-effort (failures are recorded in `/opt/ttf/optional-github.txt` and do not fail the image).
+Domain `packages.txt` files are non-redundant with core. A layer may also ship `images/<domain>/packages-pre.txt` (same spec format; required, not optional) for packages that must finish installing before the main list — microbiome uses this for `SpiecEasi` so `MicroSSNet` can load. Optional GitHub add-ons live in `images/<domain>/packages-github.txt` and are installed best-effort (failures are recorded in `/opt/ttf/optional-github.txt` and do not fail the image).
 
 ### Packages dropped or moved (CRAN / Bioc 3.20)
 
@@ -98,7 +98,7 @@ Verified against current CRAN and Bioconductor **3.20** (R 4.4.3). These names f
 | `PopGenome` | ecoevo | Archived CRAN (2022-11-22) | Omitted; no maintained substitute in this image |
 | `pagoo` | ecoevo | Archived CRAN (2024-05-04) | Optional `github::iferres/pagoo`; pangenome viz via `gggenes` / `genoPlotR` / `micropan` |
 
-Included from GitHub in the **default** microbiome image (no compilation): `github::david-barnett/microViz@0.12.7`. That is the latest release whose `DESCRIPTION` is compatible with R 4.4.3 and the 2025-04-16 PPM snapshot (`ggplot2` 3.5.2, `vegan` 2.6-10, `ggiraph` 0.8.13). Unpinned HEAD (`0.13.0+`) requires `ggplot2 >= 4.0.0`, `vegan >= 2.7.0`, and `ggiraph >= 0.9.1`, which `pak::pkg_install(..., upgrade = FALSE)` cannot solve against core. Pin GitHub specs that participate in the required solve; optional add-ons in `packages-github.txt` stay unpinned because a HEAD failure there does not fail the image.
+Included from GitHub in the **default** microbiome image (no compilation): `github::david-barnett/microViz@0.12.7`. That is the latest release whose `DESCRIPTION` is compatible with R 4.4.3 and the 2025-04-16 PPM snapshot (`ggplot2` 3.5.2, `vegan` 2.6-10, `ggiraph` 0.8.13). Unpinned HEAD (`0.13.0+`) requires `ggplot2 >= 4.0.0`, `vegan >= 2.7.0`, and `ggiraph >= 0.9.1`, which `pak::pkg_install(..., upgrade = FALSE)` cannot solve against core. `github::zdk123/SpiecEasi@v1.1.1` is in `packages-pre.txt` (own `pak` pass) because `MicroSSNet` NAMESPACE-imports it while only Suggesting it. Pin GitHub specs that participate in the required solve; optional add-ons in `packages-github.txt` stay unpinned because a HEAD failure there does not fail the image.
 
 `tinytex` is added to core so TinyTeX can be installed and managed from R.
 

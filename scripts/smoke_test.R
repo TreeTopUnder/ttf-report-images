@@ -5,6 +5,7 @@
 parse_cli <- function(args) {
   out <- list(
     packages = "/opt/ttf/packages.txt",
+    pre = "/opt/ttf/packages-pre.txt",
     image = Sys.getenv("TTF_IMAGE_NAME", unset = NA_character_),
     manifest = "/opt/ttf/manifest.json",
     quarto = NA
@@ -31,6 +32,8 @@ parse_cli <- function(args) {
     val <- args[[i + 1L]]
     if (key == "--packages") {
       out$packages <- val
+    } else if (key == "--pre") {
+      out$pre <- val
     } else if (key == "--image") {
       out$image <- val
     } else if (key == "--manifest") {
@@ -47,8 +50,11 @@ trim <- function(x) {
   sub("\\s+$", "", sub("^\\s+", "", x))
 }
 
-requested_names <- function(path) {
+requested_names <- function(path, missing_ok = FALSE) {
   if (!file.exists(path)) {
+    if (missing_ok) {
+      return(character())
+    }
     stop("Package list not found: ", path, call. = FALSE)
   }
   lines <- readLines(path, warn = FALSE, encoding = "UTF-8")
@@ -168,13 +174,16 @@ main <- function(args = commandArgs(trailingOnly = TRUE)) {
   message("Smoke test for ", cfg$image)
 
   have <- rownames(installed.packages())
-  needed <- requested_names(cfg$packages)
+  needed <- unique(c(
+    requested_names(cfg$pre, missing_ok = TRUE),
+    requested_names(cfg$packages)
+  ))
   missing <- setdiff(needed, have)
   if (length(missing)) {
-    stop("packages.txt entries not installed: ", paste(missing, collapse = ", "),
+    stop("Requested package(s) not installed: ", paste(missing, collapse = ", "),
          call. = FALSE)
   }
-  message("All ", length(needed), " packages.txt entries are installed.")
+  message("All ", length(needed), " requested package(s) are installed.")
 
   keys <- KEY_LOAD[[cfg$image]]
   if (is.null(keys)) {
