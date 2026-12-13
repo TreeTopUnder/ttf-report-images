@@ -80,6 +80,7 @@ Package lists are comment-friendly, one spec per line:
 | `ggplot2` | CRAN |
 | `bioc::DESeq2` | Bioconductor |
 | `github::owner/repo` | GitHub (optional / explicit) |
+| `github::owner/repo@tag` | GitHub, pinned to a tag / SHA |
 
 Domain `packages.txt` files are non-redundant with core. Optional GitHub add-ons live in `images/<domain>/packages-github.txt` and are installed best-effort (failures are recorded in `/opt/ttf/optional-github.txt` and do not fail the image).
 
@@ -97,7 +98,7 @@ Verified against current CRAN and Bioconductor **3.20** (R 4.4.3). These names f
 | `PopGenome` | ecoevo | Archived CRAN (2022-11-22) | Omitted; no maintained substitute in this image |
 | `pagoo` | ecoevo | Archived CRAN (2024-05-04) | Optional `github::iferres/pagoo`; pangenome viz via `gggenes` / `genoPlotR` / `micropan` |
 
-Included from GitHub in the **default** microbiome image (no compilation): `github::david-barnett/microViz`.
+Included from GitHub in the **default** microbiome image (no compilation): `github::david-barnett/microViz@0.12.7`. That is the latest release whose `DESCRIPTION` is compatible with R 4.4.3 and the 2025-04-16 PPM snapshot (`ggplot2` 3.5.2, `vegan` 2.6-10, `ggiraph` 0.8.13). Unpinned HEAD (`0.13.0+`) requires `ggplot2 >= 4.0.0`, `vegan >= 2.7.0`, and `ggiraph >= 0.9.1`, which `pak::pkg_install(..., upgrade = FALSE)` cannot solve against core. Pin GitHub specs that participate in the required solve; optional add-ons in `packages-github.txt` stay unpinned because a HEAD failure there does not fail the image.
 
 `tinytex` is added to core so TinyTeX can be installed and managed from R.
 
@@ -109,8 +110,10 @@ The Bioconductor `memes` package is in the ChIP-Seq image; the MEME Suite **CLI*
 | --- | --- | --- | --- |
 | Push to `main` | yes | yes | yes (`sha-…`, `latest`) |
 | Tag `v*` | yes | yes | yes (`sha-…`, tag name) |
-| Pull request to `main` | yes (no push) | no (unless labelled `build-domains`) | no |
+| Pull request to `main` | only if `images/core/` changed (no push) | domains whose `images/<domain>/` files changed; all domains if labelled `build-domains`. Layers on published `r-report-core:latest`. | no |
 | `workflow_dispatch` | `build_core` input (default true) | `domains` input (default `all`) | yes |
+
+On a pull request, a domain job also runs when that domain’s files under `images/<domain>/` change (this is how a package pin is tested without the `build-domains` label). Domain layers `FROM` the published `ghcr.io/treetopunder/r-report-core:latest` — a docker-load’d local core is not visible to buildx’s default `docker-container` driver. Changes to `images/core/` rebuild core in CI (no push) and also rebuild every domain. Adding the `build-domains` label rebuilds all domains (`labeled` retriggers the workflow).
 
 Actions → **Build images** → **Run workflow**:
 

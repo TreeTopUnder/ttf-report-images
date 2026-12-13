@@ -6,6 +6,7 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
     inputs:
       domains:
@@ -82,6 +83,12 @@ jobs:
       domains: ${{ steps.meta.outputs.domains }}
       core_ref: ${{ steps.meta.outputs.core_ref }}
     steps:
+      - name: Checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Compute tags and matrix
         id: meta
         env:
@@ -91,6 +98,7 @@ jobs:
           INPUT_DOMAINS: ${{ github.event.inputs.domains }}
           INPUT_BUILD_CORE: ${{ github.event.inputs.build_core }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           SHORT_SHA="${SHA:0:7}"
@@ -112,13 +120,20 @@ jobs:
           if [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_BUILD_CORE" == "false" ]]; then
             BUILD_CORE=false
           fi
+          # PRs layer domains on published r-report-core:latest unless this
+          # change touches images/core/ (detected below).
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            BUILD_CORE=false
+          fi
 
           BUILD_DOMAINS=false
+          LABEL_ALL=false
           if [[ "$EVENT_NAME" == "push" || "$EVENT_NAME" == "workflow_dispatch" ]]; then
             BUILD_DOMAINS=true
           fi
           if [[ "$EVENT_NAME" == "pull_request" && ",${PR_LABELS}," == *",build-domains,"* ]]; then
             BUILD_DOMAINS=true
+            LABEL_ALL=true
           fi
 
           ALL='["microbiome","rnaseq","chipseq","gwas","ecoevo"]'
@@ -149,6 +164,59 @@ jobs:
             fi
             JSON+="]"
             DOMAINS="${JSON}"
+          fi
+
+          # PRs without the build-domains label still build domains whose
+          # image files (or the shared installer) changed, so a package pin
+          # is exercised without rebuilding every green layer.
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if [[ -z "${BASE_SHA:-}" ]]; then
+              echo "missing pull_request.base.sha" >&2
+              exit 1
+            fi
+            mapfile -t CHANGED < <(git diff --name-only "${BASE_SHA}...${SHA}")
+            SHARED=false
+            CORE_CHANGED=false
+            declare -A WANT=()
+            for f in "${CHANGED[@]}"; do
+              case "$f" in
+                images/core/*)
+                  CORE_CHANGED=true
+                  SHARED=true
+                  ;;
+                scripts/install_packages.R|scripts/smoke_test.R)
+                  SHARED=true
+                  ;;
+                images/microbiome/*) WANT[microbiome]=1 ;;
+                images/rnaseq/*) WANT[rnaseq]=1 ;;
+                images/chipseq/*) WANT[chipseq]=1 ;;
+                images/gwas/*) WANT[gwas]=1 ;;
+                images/ecoevo/*) WANT[ecoevo]=1 ;;
+              esac
+            done
+            if [[ "$CORE_CHANGED" == "true" ]]; then
+              BUILD_CORE=true
+            fi
+            if [[ "$LABEL_ALL" == "true" || "$SHARED" == "true" ]]; then
+              BUILD_DOMAINS=true
+              DOMAINS="${ALL}"
+            elif [[ ${#WANT[@]} -gt 0 ]]; then
+              JSON="["
+              FIRST=1
+              for p in microbiome rnaseq chipseq gwas ecoevo; do
+                if [[ -n "${WANT[$p]:-}" ]]; then
+                  if [[ "$FIRST" -eq 1 ]]; then
+                    JSON+="\"${p}\""
+                    FIRST=0
+                  else
+                    JSON+=",\"${p}\""
+                  fi
+                fi
+              done
+              JSON+="]"
+              DOMAINS="${JSON}"
+              BUILD_DOMAINS=true
+            fi
           fi
 
           if [[ "$BUILD_CORE" == "true" ]]; then
@@ -299,7 +367,6 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
-        if: needs.prepare.outputs.push == 'true'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -313,25 +380,15 @@ jobs:
           CORE_REF: ${{ needs.build-core.outputs.ref }}
         run: |
           set -euo pipefail
+          # PRs cannot consume a docker-load'd local core: buildx's default
+          # docker-container driver looks up FROM on Docker Hub
+          # (docker.io/local/r-report-core:ci) and fails. Layer on the
+          # already-published GHCR core instead.
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            echo "image=local/r-report-core:ci" >> "$GITHUB_OUTPUT"
+            echo "image=${REGISTRY}/${IMAGE_OWNER}/r-report-core:latest" >> "$GITHUB_OUTPUT"
           else
             echo "image=${REGISTRY}/${IMAGE_OWNER}/r-report-core:${CORE_REF}" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Build local core (PR domain builds only)
-        if: github.event_name == 'pull_request'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: images/core/Dockerfile
-          push: false
-          load: true
-          tags: local/r-report-core:ci
-          provenance: false
-          sbom: false
-          build-args: |
-            QUARTO_VERSION=${{ env.QUARTO_VERSION }}
 
       - name: Docker metadata
         id: meta
@@ -355,6 +412,7 @@ jobs:
           file: images/${{ matrix.domain }}/Dockerfile
           push: ${{ needs.prepare.outputs.push == 'true' }}
           load: ${{ needs.prepare.outputs.push != 'true' }}
+          pull: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: false

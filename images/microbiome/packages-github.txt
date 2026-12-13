@@ -1,6 +1,7 @@
 # Optional GitHub / r-universe add-ons for r-report-microbiome.
-# Installed best-effort after packages.txt. Failures are recorded in
-# /opt/ttf/optional-github.txt and do NOT fail the image build.
+# Installed best-effort after packages.txt (one spec at a time). Failures are
+# recorded in /opt/ttf/optional-github.txt and do NOT fail the image build.
+# These remain unpinned HEAD: they are not part of the required pak solve.
 #
 # Archived on CRAN (2026); maintained on GitHub / r-universe:
 github::bgreenwell/vip
