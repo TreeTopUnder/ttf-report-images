@@ -49,5 +49,8 @@ bioc::KEGGREST
 bioc::ggtree
 bioc::ggtreeExtra
 
-# GitHub (no-compile, r-universe/GitHub; see README for optional add-ons)
-github::david-barnett/microViz
+# GitHub (no-compile). Pin the last release compatible with r-report-core's
+# PPM snapshot 2025-04-16 (ggplot2 3.5.2, vegan 2.6-10, ggiraph 0.8.13).
+# Unpinned HEAD (0.13.0+) requires ggplot2 >= 4.0.0, vegan >= 2.7.0, and
+# ggiraph >= 0.9.1, which pak cannot solve with upgrade = FALSE on that pin.
+github::david-barnett/microViz@0.12.7

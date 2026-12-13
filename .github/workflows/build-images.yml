@@ -6,6 +6,7 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
     inputs:
       domains:
@@ -82,6 +83,12 @@ jobs:
       domains: ${{ steps.meta.outputs.domains }}
       core_ref: ${{ steps.meta.outputs.core_ref }}
     steps:
+      - name: Checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Compute tags and matrix
         id: meta
         env:
@@ -91,6 +98,7 @@ jobs:
           INPUT_DOMAINS: ${{ github.event.inputs.domains }}
           INPUT_BUILD_CORE: ${{ github.event.inputs.build_core }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           SHORT_SHA="${SHA:0:7}"
@@ -149,6 +157,51 @@ jobs:
             fi
             JSON+="]"
             DOMAINS="${JSON}"
+          fi
+
+          # PRs without the build-domains label still build domains whose
+          # image files (or the shared installer) changed, so a package pin
+          # is exercised without rebuilding every green layer.
+          if [[ "$EVENT_NAME" == "pull_request" && "$BUILD_DOMAINS" != "true" ]]; then
+            if [[ -z "${BASE_SHA:-}" ]]; then
+              echo "missing pull_request.base.sha" >&2
+              exit 1
+            fi
+            mapfile -t CHANGED < <(git diff --name-only "${BASE_SHA}...${SHA}")
+            SHARED=false
+            declare -A WANT=()
+            for f in "${CHANGED[@]}"; do
+              case "$f" in
+                scripts/install_packages.R|scripts/smoke_test.R|images/core/*)
+                  SHARED=true
+                  ;;
+                images/microbiome/*) WANT[microbiome]=1 ;;
+                images/rnaseq/*) WANT[rnaseq]=1 ;;
+                images/chipseq/*) WANT[chipseq]=1 ;;
+                images/gwas/*) WANT[gwas]=1 ;;
+                images/ecoevo/*) WANT[ecoevo]=1 ;;
+              esac
+            done
+            if [[ "$SHARED" == "true" ]]; then
+              BUILD_DOMAINS=true
+              DOMAINS="${ALL}"
+            elif [[ ${#WANT[@]} -gt 0 ]]; then
+              JSON="["
+              FIRST=1
+              for p in microbiome rnaseq chipseq gwas ecoevo; do
+                if [[ -n "${WANT[$p]:-}" ]]; then
+                  if [[ "$FIRST" -eq 1 ]]; then
+                    JSON+="\"${p}\""
+                    FIRST=0
+                  else
+                    JSON+=",\"${p}\""
+                  fi
+                fi
+              done
+              JSON+="]"
+              DOMAINS="${JSON}"
+              BUILD_DOMAINS=true
+            fi
           fi
 
           if [[ "$BUILD_CORE" == "true" ]]; then
