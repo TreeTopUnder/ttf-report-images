@@ -17,15 +17,16 @@ have_docker() {
 }
 
 run_one() {
-  local input="$1"
-  local out="$2"
-  rm -rf "$out"
-  mkdir -p "$out"
+  local rel_input="$1"
+  local rel_out="$2"
+  local host_out="${ROOT}/${rel_out}"
+  rm -rf "${host_out}"
+  mkdir -p "${host_out}"
   docker run --rm \
     -v "${ROOT}:/work" \
     -w /work \
     "${IMAGE}" \
-    Rscript scripts/render_microbiome_fixture.R "${input}" "${out}"
+    Rscript scripts/render_microbiome_fixture.R "/work/${rel_input}" "/work/${rel_out}"
 }
 
 if ! have_docker; then
@@ -47,6 +48,6 @@ if ! docker pull "${IMAGE}"; then
   exit 0
 fi
 
-run_one "/work/tests/fixtures/microbiome/counts" "/work/tmp/microbiome-smoke-counts"
-run_one "/work/tests/fixtures/microbiome/relab" "/work/tmp/microbiome-smoke-relab"
+run_one "tests/fixtures/microbiome/counts" "tmp/microbiome-smoke-counts"
+run_one "tests/fixtures/microbiome/relab" "tmp/microbiome-smoke-relab"
 echo "microbiome template render smoke: OK"
