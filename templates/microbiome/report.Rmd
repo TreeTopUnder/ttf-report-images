@@ -37,6 +37,7 @@ params:
   run_ml: true
   run_functional: true
   run_survival: true
+  show_code: FALSE
 ---
 
 <!--
@@ -101,7 +102,7 @@ suppressPackageStartupMessages({
 })
 
 knitr::opts_chunk$set(
-  echo = TRUE,
+  echo = isTRUE(params$show_code),
   message = FALSE,
   warning = FALSE,
   fig.width = 8,

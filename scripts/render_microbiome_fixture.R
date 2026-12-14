@@ -35,7 +35,8 @@ rmarkdown::render(
     run_network = TRUE,
     run_ml = TRUE,
     run_functional = TRUE,
-    run_survival = TRUE
+    run_survival = TRUE,
+    show_code = FALSE
   )
 )
 html <- file.path(out_dir, "report.html")
