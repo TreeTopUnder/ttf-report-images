@@ -76,6 +76,14 @@
           "type": "string",
           "default": ""
         },
+        "depth_col": {
+          "type": "string",
+          "default": ""
+        },
+        "pseudo_depth": {
+          "type": "number",
+          "default": 1000000
+        },
         "results_dir": {
           "type": "string",
           "default": "results"
@@ -134,7 +142,8 @@
             "contrast_levels",
             "analysis_date",
             "ttf_colors",
-            "section_status"
+            "section_status",
+            "ttf_as_count_ps"
           ]
         },
         {
@@ -334,14 +343,18 @@
             "ps",
             "meta",
             "group_col",
-            "contrast"
+            "contrast",
+            "depth_col",
+            "pseudo_depth"
           ],
           "outputs": [
             "results/tables/da_*.tsv",
             "results/tables/da_consensus_overlap.tsv",
             "results/tables/da_method_status.tsv",
+            "results/tables/da_pseudo_count_depths.tsv",
             "results/figures/da_deseq2_volcano.*",
             "results/rds/da_consensus.rds",
+            "results/rds/phyloseq_da_counts.rds",
             "results/maaslin2/"
           ]
         },

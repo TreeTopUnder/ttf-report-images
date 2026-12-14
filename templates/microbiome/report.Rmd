@@ -30,6 +30,8 @@ params:
   time_col: "time"
   event_col: "event"
   group_colors: ""
+  depth_col: ""
+  pseudo_depth: 1000000
   results_dir: "results"
   run_network: true
   run_ml: true
@@ -44,9 +46,10 @@ image: ghcr.io/treetopunder/r-report-microbiome:latest
 upstream: nf-core/ampliseq | DADA2 | QIIME 2 | MetaPhlAn | HUMAnN | PICRUSt2
 sample_id_rule: metadata[[params$sample_id_col]] must match phyloseq sample_names / count-table column names (case-sensitive). Original names are kept (whitespace trimmed only).
 input_layout: |
-  <input_dir>/metadata.csv          required columns: sample_id, group; optional: subject, batch, time, event, is_neg, dna_conc
+  <input_dir>/metadata.csv          required columns: sample_id, group; optional: subject, batch, time, event, is_neg, dna_conc, and a total-reads column named in params$depth_col
   <input_dir>/phyloseq.rds          OR counts.csv + taxonomy.csv [+ tree.nwk] OR *.biom
   <input_dir>/counts.csv            taxon_id column + one column per sample (integers, or relative abundances)
+  <input_dir>/*mpa*stat*            optional MetaPhlAn read-stats table (sample + nreads / mapped_reads) for DESeq2/dar pseudo-counts
   <input_dir>/taxonomy.csv          taxon_id + Kingdom..Species (or SILVA/GTDB ranks)
   <input_dir>/tree.nwk              optional rooted Newick
   <input_dir>/pred_metagenome_unstrat.tsv   optional PICRUSt2 KO/pathway table (samples as columns)
@@ -67,8 +70,9 @@ This template is a **superset**. Delete any `SAFE_TO_REMOVE: yes` chunk (or set 
 | Role | Path / columns |
 | --- | --- |
 | Upstream | nf-core/ampliseq, DADA2, QIIME 2, MetaPhlAn, HUMAnN, PICRUSt2 |
-| Metadata | `params$metadata_file` (default `metadata.csv`): `sample_id`, `params$group_col`; optional `subject`, `batch`, `time`, `event`, `is_neg`, `dna_conc` |
+| Metadata | `params$metadata_file` (default `metadata.csv`): `sample_id`, `params$group_col`; optional `subject`, `batch`, `time`, `event`, `is_neg`, `dna_conc`, and a total-reads column named in `params$depth_col` |
 | Counts | `phyloseq.rds` **or** `counts.csv` + `taxonomy.csv` **or** `*.biom`; optional `tree.nwk` |
+| Depth | Optional `params$depth_col` or a MetaPhlAn read-stats table; otherwise `params$pseudo_depth` (default 1e6) scales relative abundances for DESeq2/dar only |
 | IDs | Sample IDs in metadata must **exactly** match phyloseq `sample_names()` / count-table headers (names are not rewritten) |
 | Functional | `pred_metagenome_unstrat.tsv` (PICRUSt2) when `params$run_functional` |
 | Outputs | `report.html`; `results/tables/*.tsv`; `results/figures/*.png`+`.pdf`; `results/rds/*.rds` |
@@ -83,7 +87,7 @@ This template is a **superset**. Delete any `SAFE_TO_REMOVE: yes` chunk (or set 
 # DEPENDS_ON: none
 # SAFE_TO_REMOVE: no
 # INPUTS: YAML params
-# OUTPUTS: results/{tables,figures,rds}/; helper functions ttf_*; contrast_levels; covariate_cols; analysis_date; ttf_colors; section_status
+# OUTPUTS: results/{tables,figures,rds}/; helper functions ttf_*; contrast_levels; covariate_cols; analysis_date; ttf_colors; section_status; ttf_as_count_ps
 suppressPackageStartupMessages({
   library(tidyverse)
   library(knitr)
@@ -503,6 +507,132 @@ ttf_is_counts <- function(mat) {
   all(abs(x - round(x)) < 1e-8)
 }
 
+ttf_positive_numeric <- function(x) {
+  v <- suppressWarnings(as.numeric(x))
+  if (!length(v) || any(!is.finite(v) | v <= 0)) return(NULL)
+  v
+}
+
+ttf_metaphlan_depth_files <- function() {
+  named <- ttf_find(c(
+    "mpa_stats.tsv", "mpa_stats.txt", "metaphlan_stats.tsv", "metaphlan_stats.txt",
+    "read_stats.tsv", "read_stats.txt", "nreads.tsv", "nreads.txt",
+    "mapped_reads.tsv", "mapped_reads.txt"
+  ))
+  hits <- character()
+  if (ttf_nz(named)) hits <- c(hits, named)
+  hits <- c(
+    hits,
+    ttf_find_pattern("(?i)(mpa|metaphlan).*(stat|nread|map)"),
+    ttf_find_pattern("(?i)(read.?stats?|mapped.?reads|nreads)")
+  )
+  unique(hits[!is.na(hits) & nzchar(hits)])
+}
+
+ttf_read_sample_depth_table <- function(path, samples) {
+  samples <- as.character(samples)
+  df <- tryCatch(as.data.frame(ttf_read_table(path)), error = function(e) NULL)
+  if (is.null(df) || !nrow(df) || ncol(df) < 2L) return(NULL)
+  names(df) <- trimws(as.character(names(df)))
+  id_names <- names(df)[tolower(names(df)) %in% c(
+    "sample", "sample_id", "sampleid", "sample_name", "id"
+  )]
+  if (!length(id_names)) {
+    first <- as.character(df[[1]])
+    if (length(intersect(first, samples)) >= max(1L, floor(0.5 * length(samples)))) {
+      id_names <- names(df)[1]
+    }
+  }
+  if (!length(id_names)) return(NULL)
+  id_col <- id_names[[1]]
+  depth_names <- names(df)[grepl(
+    "(?i)^(n_?reads|mapped_reads|reads_processed|total_reads|read_count|library_size|estimated_number_of_reads)",
+    names(df)
+  )]
+  if (!length(depth_names)) {
+    depth_names <- names(df)[vapply(df, function(z) {
+      if (is.numeric(z)) return(TRUE)
+      all(!is.na(suppressWarnings(as.numeric(z))))
+    }, logical(1))]
+    depth_names <- setdiff(depth_names, id_col)
+  }
+  if (!length(depth_names)) return(NULL)
+  vals <- ttf_positive_numeric(df[[depth_names[[1]]]])
+  if (is.null(vals)) return(NULL)
+  named <- stats::setNames(vals, as.character(df[[id_col]]))
+  named <- named[samples]
+  if (any(is.na(named))) return(NULL)
+  as.numeric(named)
+}
+
+ttf_resolve_library_depth <- function(samples, meta_df) {
+  samples <- as.character(samples)
+  dcol <- as.character(ttf_param("depth_col", ""))[[1]]
+  if (ttf_nz(dcol)) {
+    if (!dcol %in% names(meta_df)) {
+      stop(
+        "params$depth_col=`", dcol, "` is not a metadata column. Available: ",
+        paste(names(meta_df), collapse = ", "),
+        call. = FALSE
+      )
+    }
+    vals <- ttf_positive_numeric(meta_df[samples, dcol, drop = TRUE])
+    if (is.null(vals)) {
+      stop(
+        "params$depth_col=`", dcol, "` must be a positive number for every sample.",
+        call. = FALSE
+      )
+    }
+    return(list(
+      values = stats::setNames(vals, samples), method = "true_depth",
+      detail = paste0("metadata column `", dcol, "`")
+    ))
+  }
+  for (path in ttf_metaphlan_depth_files()) {
+    vals <- ttf_read_sample_depth_table(path, samples)
+    if (!is.null(vals)) {
+      return(list(
+        values = stats::setNames(vals, samples), method = "metaphlan_stats",
+        detail = paste0("MetaPhlAn read stats `", basename(path), "`")
+      ))
+    }
+  }
+  pd <- suppressWarnings(as.numeric(ttf_param("pseudo_depth", 1e6))[[1]])
+  if (!is.finite(pd) || pd <= 0) pd <- 1e6
+  list(
+    values = stats::setNames(rep(pd, length(samples)), samples),
+    method = "fixed_pseudo_depth",
+    detail = paste0("params$pseudo_depth=", format(pd, scientific = FALSE, trim = TRUE))
+  )
+}
+
+# Reconstruct integer counts for DESeq2 / dar only. Original relative abundances
+# stay on `ps` for every other section.
+ttf_as_count_ps <- function(ps) {
+  otu <- ttf_otu_matrix(ps, taxa_as_rows = TRUE)
+  samples <- colnames(otu)
+  if (ttf_is_counts(otu)) {
+    return(list(
+      ps = ps,
+      method = "integer_counts",
+      detail = "native integer counts",
+      depths = colSums(otu)
+    ))
+  }
+  meta_df <- ttf_plain_df(phyloseq::sample_data(ps))
+  dep <- ttf_resolve_library_depth(samples, meta_df)
+  rs <- colSums(otu)
+  rs[!is.finite(rs) | rs <= 0] <- 1
+  rel <- sweep(otu, 2, rs, "/")
+  mat <- round(sweep(rel, 2, dep$values, "*"))
+  mat[!is.finite(mat)] <- 0
+  mat[mat < 0] <- 0
+  storage.mode(mat) <- "integer"
+  ps_out <- ps
+  phyloseq::otu_table(ps_out) <- phyloseq::otu_table(mat, taxa_are_rows = TRUE)
+  list(ps = ps_out, method = dep$method, detail = dep$detail, depths = dep$values)
+}
+
 ttf_plain_df <- function(x) {
   if (is.null(x)) return(NULL)
   if (inherits(x, "sample_data")) {
@@ -596,6 +726,8 @@ covariate_cols <- ttf_split_csv(params$covariates)
 group_col <- params$group_col
 results_root <- ttf_ensure_results()
 is_count_data <- TRUE
+da_count_source <- NA_character_
+da_count_detail <- NA_character_
 ps <- NULL
 meta <- NULL
 
@@ -721,7 +853,7 @@ if (!ttf_has_input_dir()) {
     is_count_data <- ttf_is_counts(otu_raw)
     if (!is_count_data) {
       print(ttf_note(
-        "Non-integer abundance table detected. Skipping `min_lib_size`, rarefaction, iNEXT, and later count-based DA (DESeq2, ALDEx2, corncob)."
+        "Non-integer abundance table detected. Skipping `min_lib_size`, rarefaction, and iNEXT. DESeq2 and dar will run on reconstructed pseudo-counts; ALDEx2 and corncob stay skipped."
       ))
     }
 
@@ -1304,15 +1436,15 @@ ttf_try_section("05_taxonomic_composition", {
 
 # Differential abundance consensus
 
-Runs `DESeq2`, `ANCOMBC`, `Maaslin2`, `ALDEx2`, and `corncob` on the two contrast groups with a shared reference level. `dar` (Bioconductor 3.20 / dar 1.2.0 `recipe` → `step_*` → `prep` → `bake` → `cool`) is reported separately and is not counted in `n_methods`.
+Runs `DESeq2`, `ANCOMBC`, `Maaslin2`, `ALDEx2`, and `corncob` on the two contrast groups with a shared reference level. `dar` (Bioconductor 3.20 / dar 1.2.0 `recipe` → `step_*` → `prep` → `bake` → `cool`) is reported separately and is not counted in `n_methods`. On relative-abundance input, DESeq2 and dar use reconstructed pseudo-counts; ALDEx2 and corncob stay skipped.
 
 ```{r 06_differential_abundance}
 # SECTION_ID: 06_differential_abundance
 # CLIENT_OFFERING: Differential abundance consensus
 # DEPENDS_ON: 00_setup_params, 01_ingest_qc
 # SAFE_TO_REMOVE: yes
-# INPUTS: ps; meta; group_col; contrast; covariates; tax_rank
-# OUTPUTS: results/tables/da_*.tsv; results/tables/da_consensus_overlap.tsv; results/tables/da_method_status.tsv; results/figures/da_deseq2_volcano.*; results/rds/da_consensus.rds; results/maaslin2/
+# INPUTS: ps; meta; group_col; contrast; covariates; tax_rank; depth_col; pseudo_depth
+# OUTPUTS: results/tables/da_*.tsv; results/tables/da_consensus_overlap.tsv; results/tables/da_method_status.tsv; results/tables/da_pseudo_count_depths.tsv; results/figures/da_deseq2_volcano.*; results/rds/da_consensus.rds; results/rds/phyloseq_da_counts.rds; results/maaslin2/
 set.seed(1)
 library(DESeq2)
 library(ANCOMBC)
@@ -1351,11 +1483,18 @@ ttf_try_section("06_differential_abundance", {
 
     tax_join <- ttf_tax_tbl(ps_da)
     hits <- list()
-    da_status <- tibble(method = character(), status = character(), detail = character())
-    ttf_da_status <- function(method, status, detail = "") {
+    da_status <- tibble(
+      method = character(), status = character(), detail = character(),
+      count_matrix = character()
+    )
+    ttf_da_status <- function(method, status, detail = "", count_matrix = "original") {
       da_status <<- bind_rows(
         da_status,
-        tibble(method = method, status = status, detail = as.character(detail)[[1]])
+        tibble(
+          method = method, status = status,
+          detail = as.character(detail)[[1]],
+          count_matrix = as.character(count_matrix)[[1]]
+        )
       )
     }
     ttf_join_tax <- function(df, taxon_col = "taxon") {
@@ -1370,60 +1509,114 @@ ttf_try_section("06_differential_abundance", {
       print(ttf_note("Random effect `", subj, "` is used in MaAsLin2 (`random_effects`) and ANCOM-BC2 (`rand_formula`). DESeq2/ALDEx2/corncob do not support it here."))
     }
 
-    if (!isTRUE(is_count_data)) {
-      ttf_da_status("DESeq2", "skipped", "non-integer abundances")
-      ttf_da_status("ALDEx2", "skipped", "non-integer abundances")
-      ttf_da_status("corncob", "skipped", "non-integer abundances")
-      print(ttf_note("Non-integer input: DESeq2, ALDEx2, and corncob were skipped."))
-    } else {
-      des <- tryCatch({
-        dds <- phyloseq::phyloseq_to_deseq2(
-          ps_da,
-          stats::as.formula(paste("~", paste(c(cov_ok, group_col), collapse = " + ")))
-        )
-        dds[[group_col]] <- factor(dds[[group_col]], levels = c(contrast_ref, contrast_case))
-        dds <- DESeq2::DESeq(dds, sfType = "poscounts", fitType = "local")
-        coef_name <- DESeq2::resultsNames(dds)
-        coef_use <- coef_name[grepl(group_col, coef_name, fixed = TRUE)]
-        if (!length(coef_use)) coef_use <- coef_name[length(coef_name)]
-        res <- as.data.frame(DESeq2::results(dds, name = coef_use[[1]], alpha = params$alpha))
-        res$taxon <- rownames(res)
-        res$padj <- stats::p.adjust(res$pvalue, method = "BH")
-        res
-      }, error = function(e) e)
-      if (inherits(des, "error")) {
-        ttf_da_status("DESeq2", "failed", conditionMessage(des))
-        print(ttf_note("DESeq2 failed: ", conditionMessage(des)))
+    count_pack <- ttf_as_count_ps(ps_da)
+    ps_counts <- count_pack$ps
+    da_count_source <- count_pack$method
+    da_count_detail <- count_pack$detail
+    ttf_save_rds(ps_counts, "phyloseq_da_counts")
+    if (!identical(da_count_source, "integer_counts")) {
+      ttf_write_tbl(
+        tibble(
+          sample = names(count_pack$depths),
+          depth = as.numeric(count_pack$depths),
+          method = da_count_source,
+          detail = da_count_detail
+        ),
+        "da_pseudo_count_depths"
+      )
+      extra <- if (identical(da_count_source, "fixed_pseudo_depth")) {
+        " Fixed scaling ignores true sequencing depth, so p-values are approximate."
       } else {
-        des <- ttf_join_tax(des)
-        ttf_write_tbl(des, "da_deseq2")
-        hits$DESeq2 <- des$taxon[which(des$padj < params$alpha)]
-        ttf_da_status("DESeq2", "ran", paste0("hits=", length(hits$DESeq2)))
-        vol <- des[!is.na(des$pvalue), , drop = FALSE]
-        vol$neglog10p <- -log10(vol$pvalue)
-        vol$direction <- ifelse(
-          !is.na(vol$padj) & vol$padj < params$alpha & vol$log2FoldChange > 0,
-          paste("up in", contrast_case),
-          ifelse(
-            !is.na(vol$padj) & vol$padj < params$alpha & vol$log2FoldChange < 0,
-            paste("up in", contrast_ref),
-            "NS"
-          )
-        )
-        dir_pal <- c(
-          stats::setNames(TTF_OKABE_ITO[[6]], paste("up in", contrast_case)),
-          stats::setNames(TTF_OKABE_ITO[[5]], paste("up in", contrast_ref)),
-          NS = TTF_OTHER_GREY
-        )
-        p <- vol |>
-          tidyplots::tidyplot(x = log2FoldChange, y = neglog10p, color = direction) |>
-          tidyplots::add_data_points() |>
-          tidyplots::adjust_title(paste0("DESeq2 DA (", contrast_case, " / ", contrast_ref, ")")) |>
-          tidyplots::adjust_x_axis_title(paste0("log2FC (", contrast_case, " / ", contrast_ref, ")")) |>
-          tidyplots::adjust_y_axis_title("-log10 p") |>
-          tidyplots::adjust_colors(new_colors = dir_pal)
-        ttf_ggsave(p, "da_deseq2_volcano")
+        ""
       }
+      print(ttf_note(
+        "Relative-abundance input: DESeq2 and dar ran on reconstructed pseudo-counts (",
+        da_count_source, "; ", da_count_detail,
+        "). Original relative abundances are kept for every other section.",
+        extra
+      ))
+      ttf_da_status(
+        "ALDEx2", "skipped",
+        "non-integer abundances; ALDEx2 Dirichlet-multinomial expects true counts, not reconstructed pseudo-counts",
+        "not_used"
+      )
+      ttf_da_status(
+        "corncob", "skipped",
+        "non-integer abundances; corncob models counts and is not run on reconstructed pseudo-counts",
+        "not_used"
+      )
+    }
+
+    des <- tryCatch({
+      dds0 <- phyloseq::phyloseq_to_deseq2(
+        ps_counts,
+        stats::as.formula(paste("~", paste(c(cov_ok, group_col), collapse = " + ")))
+      )
+      dds0[[group_col]] <- factor(dds0[[group_col]], levels = c(contrast_ref, contrast_case))
+      fit <- tryCatch(
+        DESeq2::DESeq(dds0, sfType = "poscounts", fitType = "local"),
+        error = function(e) e
+      )
+      fit_used <- "local"
+      if (inherits(fit, "error")) {
+        print(ttf_note(
+          "DESeq2 `fitType=\"local\"` failed (", conditionMessage(fit),
+          "); retrying `fitType=\"mean\"`."
+        ))
+        fit <- tryCatch(
+          DESeq2::DESeq(dds0, sfType = "poscounts", fitType = "mean"),
+          error = function(e) e
+        )
+        fit_used <- "mean"
+      }
+      if (inherits(fit, "error")) stop(conditionMessage(fit), call. = FALSE)
+      coef_name <- DESeq2::resultsNames(fit)
+      coef_use <- coef_name[grepl(group_col, coef_name, fixed = TRUE)]
+      if (!length(coef_use)) coef_use <- coef_name[length(coef_name)]
+      res <- as.data.frame(DESeq2::results(fit, name = coef_use[[1]], alpha = params$alpha))
+      res$taxon <- rownames(res)
+      res$padj <- stats::p.adjust(res$pvalue, method = "BH")
+      attr(res, "fitType") <- fit_used
+      res
+    }, error = function(e) e)
+    if (inherits(des, "error")) {
+      ttf_da_status("DESeq2", "failed", conditionMessage(des), da_count_source)
+      print(ttf_note("DESeq2 failed: ", conditionMessage(des)))
+    } else {
+      fit_used <- attr(des, "fitType")
+      if (is.null(fit_used)) fit_used <- "local"
+      des <- ttf_join_tax(des)
+      ttf_write_tbl(des, "da_deseq2")
+      hits$DESeq2 <- des$taxon[which(des$padj < params$alpha)]
+      ttf_da_status(
+        "DESeq2", "ran",
+        paste0("hits=", length(hits$DESeq2), "; sfType=poscounts; fitType=", fit_used),
+        da_count_source
+      )
+      vol <- des[!is.na(des$pvalue), , drop = FALSE]
+      vol$neglog10p <- -log10(vol$pvalue)
+      vol$direction <- ifelse(
+        !is.na(vol$padj) & vol$padj < params$alpha & vol$log2FoldChange > 0,
+        paste("up in", contrast_case),
+        ifelse(
+          !is.na(vol$padj) & vol$padj < params$alpha & vol$log2FoldChange < 0,
+          paste("up in", contrast_ref),
+          "NS"
+        )
+      )
+      dir_pal <- c(
+        stats::setNames(TTF_OKABE_ITO[[6]], paste("up in", contrast_case)),
+        stats::setNames(TTF_OKABE_ITO[[5]], paste("up in", contrast_ref)),
+        NS = TTF_OTHER_GREY
+      )
+      p <- vol |>
+        tidyplots::tidyplot(x = log2FoldChange, y = neglog10p, color = direction) |>
+        tidyplots::add_data_points() |>
+        tidyplots::adjust_title(paste0("DESeq2 DA (", contrast_case, " / ", contrast_ref, ")")) |>
+        tidyplots::adjust_x_axis_title(paste0("log2FC (", contrast_case, " / ", contrast_ref, ")")) |>
+        tidyplots::adjust_y_axis_title("-log10 p") |>
+        tidyplots::adjust_colors(new_colors = dir_pal)
+      ttf_ggsave(p, "da_deseq2_volcano")
     }
 
     an <- tryCatch({
@@ -1531,7 +1724,7 @@ ttf_try_section("06_differential_abundance", {
         al <- ttf_join_tax(al)
         ttf_write_tbl(al, "da_aldex2")
         hits$ALDEx2 <- al$taxon[which(al$padj < params$alpha)]
-        ttf_da_status("ALDEx2", "ran", paste0("mc.samples=128; hits=", length(hits$ALDEx2)))
+        ttf_da_status("ALDEx2", "ran", paste0("mc.samples=128; hits=", length(hits$ALDEx2)), "integer_counts")
       }
     }
 
@@ -1553,16 +1746,13 @@ ttf_try_section("06_differential_abundance", {
         cob_df <- ttf_join_tax(cob_df)
         ttf_write_tbl(cob_df, "da_corncob")
         hits$corncob <- cob_df$taxon[which(cob_df$padj < params$alpha)]
-        ttf_da_status("corncob", "ran", paste0("hits=", length(hits$corncob)))
+        ttf_da_status("corncob", "ran", paste0("hits=", length(hits$corncob)), "integer_counts")
       }
     }
 
-    dar_tbl <- if (!isTRUE(is_count_data)) {
-      ttf_da_status("dar", "skipped", "non-integer abundances")
-      NULL
-    } else tryCatch({
+    dar_tbl <- tryCatch({
       if (identical(tax_rank_used, "ASV")) stop("dar needs a taxonomic rank in tax_info")
-      ps_dar <- ps_da
+      ps_dar <- ps_counts
       sd_dar <- ttf_plain_df(phyloseq::sample_data(ps_dar))
       if ("sample_id" %in% names(sd_dar)) sd_dar$sample_id <- NULL
       phyloseq::sample_data(ps_dar) <- phyloseq::sample_data(sd_dar)
@@ -1577,18 +1767,20 @@ ttf_try_section("06_differential_abundance", {
       baked <- dar::bake(prepped, count_cutoff = max(1L, min(2L, n_da)))
       dar::cool(baked)
     }, error = function(e) e)
-    if (is.null(dar_tbl)) {
-      # already recorded as skipped
-    } else if (inherits(dar_tbl, "error")) {
-      ttf_da_status("dar", "failed", conditionMessage(dar_tbl))
+    if (inherits(dar_tbl, "error")) {
+      ttf_da_status("dar", "failed", conditionMessage(dar_tbl), da_count_source)
       print(ttf_note("dar skipped: ", conditionMessage(dar_tbl)))
     } else if (is.data.frame(dar_tbl) && nrow(dar_tbl)) {
       idcol <- if ("taxa_id" %in% names(dar_tbl)) "taxa_id" else names(dar_tbl)[[1]]
       dar_tbl <- ttf_join_tax(dar_tbl, idcol)
       ttf_write_tbl(dar_tbl, "da_dar")
-      ttf_da_status("dar", "ran", paste0("consensus rows=", nrow(dar_tbl), " (not counted in n_methods)"))
+      ttf_da_status(
+        "dar", "ran",
+        paste0("consensus rows=", nrow(dar_tbl), " (not counted in n_methods)"),
+        da_count_source
+      )
     } else {
-      ttf_da_status("dar", "ran", "no consensus taxa")
+      ttf_da_status("dar", "ran", "no consensus taxa", da_count_source)
     }
 
     consensus_methods <- setdiff(names(hits), "dar")
@@ -1709,7 +1901,7 @@ ttf_try_section("07_cooccurrence_network", {
 
 # Single-sample networks
 
-Toggled with `params$run_network`. `MicroSSNet::ssn_pipeline()` with `ssn_method = "ssPCC"` requires at least 20 samples.
+Toggled with `params$run_network`. `MicroSSNet::ssn_pipeline()` with `ssn_method = "ssPCC"` requires at least 20 samples. `control` is a group level with ≥ 10 samples (not `"all"`): pinned MicroSSNet `ace2b059` `sspcc_cal()` reads undefined `total_num` on the `"all"` path.
 
 ```{r 07a_single_sample_network}
 # SECTION_ID: 07a_single_sample_network
@@ -1731,42 +1923,85 @@ ttf_try_section("07a_single_sample_network", {
     print(ttf_note("Single-sample network skipped — ssPCC requires at least 20 samples and 5 taxa (have ",
                    phyloseq::nsamples(ps), " samples)."))
   } else {
-    ssn_dir <- file.path(results_root, "microssnet")
-    fs::dir_create(ssn_dir)
-    sow <- tryCatch({
-      library(MicroSSNet)
-      old_wd <- getwd()
-      on.exit(setwd(old_wd), add = TRUE)
-      setwd(ssn_dir)
-      MicroSSNet::ssn_pipeline(
-        table1 = ps,
-        group_df = NULL,
-        vscol1 = group_col,
-        vscol2 = group_col,
-        ssn_method = "ssPCC",
-        control = "all",
-        top = max(phyloseq::ntaxa(ps), 1L),
-        pvl_threshold = params$min_prevalence,
-        r_threshold = 0.3,
-        scale = TRUE,
-        save = TRUE,
-        pca = FALSE,
-        pcoa = FALSE,
-        limma = FALSE,
-        property = FALSE,
-        phyloseq_tax_rank = params$tax_rank,
-        phyloseq_transform = "none"
-      )
-    }, error = function(e) e)
-    if (inherits(sow, "error")) {
-      ttf_record("07a_single_sample_network", "skipped", conditionMessage(sow))
-      print(ttf_note("MicroSSNet ssn_pipeline skipped: ", conditionMessage(sow)))
-    } else if (is.data.frame(sow) && nrow(sow)) {
-      ttf_write_tbl(sow, "ssn_node_weights")
-      ttf_save_rds(sow, "ssn_sow")
-      cat("MicroSSNet node-weight rows: ", nrow(sow), "\n", sep = "")
+    ssn_gdf <- ttf_plain_df(phyloseq::sample_data(ps))
+    grp_n <- table(as.character(ssn_gdf[[group_col]]))
+    ssn_control <- NA_character_
+    n_ref <- if (!is.na(contrast_ref) && contrast_ref %in% names(grp_n)) {
+      unname(as.numeric(grp_n[contrast_ref]))
     } else {
-      print(ttf_note("MicroSSNet ssn_pipeline returned no node weights."))
+      NA_real_
+    }
+    if (is.finite(n_ref) && n_ref >= 10) {
+      ssn_control <- contrast_ref
+    } else {
+      ok <- names(grp_n)[as.numeric(grp_n) >= 10]
+      if (length(ok)) {
+        ssn_control <- names(sort(grp_n[ok], decreasing = TRUE))[[1]]
+      }
+    }
+    glom_ssn <- ttf_glom(ps, params$tax_rank)
+    n_tax_g <- phyloseq::ntaxa(glom_ssn$ps)
+    n_edge_max <- as.integer(n_tax_g * (n_tax_g - 1L) / 2L)
+    # ace2b059 select_top_edges() does table[idx[(n+1):nrow], ] <- 0 and errors
+    # if top >= remaining edges (NA row index). top is edges-to-keep, not ntaxa.
+    top_n <- if (n_edge_max >= 2L) max(1L, min(20L, n_edge_max - 1L)) else NA_integer_
+    if (!ttf_nz(ssn_control)) {
+      ttf_record(
+        "07a_single_sample_network", "skipped",
+        "no group with >=10 samples for ssPCC control (control='all' hits MicroSSNet ace2b059 total_num bug)"
+      )
+      print(ttf_note(
+        "MicroSSNet ssPCC skipped: pinned commit ace2b059 `sspcc_cal()` (control=\"all\") ",
+        "reads undefined `total_num`. Need a grouping level with at least 10 samples to use `sspcc_cal2()`."
+      ))
+    } else if (is.na(top_n)) {
+      ttf_record("07a_single_sample_network", "skipped", "too few taxa for ssPCC edges")
+      print(ttf_note("MicroSSNet ssPCC skipped — need at least 2 taxa after glom to form edges."))
+    } else {
+      ssn_dir <- file.path(results_root, "microssnet")
+      fs::dir_create(ssn_dir)
+      sow <- tryCatch({
+        library(MicroSSNet)
+        old_wd <- getwd()
+        on.exit(setwd(old_wd), add = TRUE)
+        setwd(ssn_dir)
+        # control is a group level, not "all": ace2b059 sspcc_cal() uses total_num
+        # without defining it (defines total_n). sspcc_cal2() defines total_num
+        # when control is a level with >= 10 samples. group_df=NULL keeps
+        # phyloseq sample_id as column 1 (ssn_pipeline later uses group_df[[1]]
+        # as sample names). r_bg_abs_min=0 keeps enough edges for select_top_edges.
+        MicroSSNet::ssn_pipeline(
+          table1 = ps,
+          group_df = NULL,
+          vscol1 = group_col,
+          vscol2 = group_col,
+          ssn_method = "ssPCC",
+          control = ssn_control,
+          top = top_n,
+          pvl_threshold = params$min_prevalence,
+          r_bg_abs_min = 0,
+          r_threshold = 0.3,
+          scale = TRUE,
+          save = TRUE,
+          pca = FALSE,
+          pcoa = FALSE,
+          limma = FALSE,
+          property = FALSE,
+          phyloseq_tax_rank = params$tax_rank,
+          phyloseq_transform = "none"
+        )
+      }, error = function(e) e)
+      if (inherits(sow, "error")) {
+        ttf_record("07a_single_sample_network", "skipped", conditionMessage(sow))
+        print(ttf_note("MicroSSNet ssn_pipeline skipped: ", conditionMessage(sow)))
+      } else if (is.data.frame(sow) && nrow(sow)) {
+        ttf_write_tbl(sow, "ssn_node_weights")
+        ttf_save_rds(sow, "ssn_sow")
+        cat("MicroSSNet node-weight rows: ", nrow(sow),
+            " | ssPCC control=", ssn_control, "\n", sep = "")
+      } else {
+        print(ttf_note("MicroSSNet ssn_pipeline returned no node weights."))
+      }
     }
   }
 })
@@ -2089,8 +2324,8 @@ ttf_try_section("10_optional_clinical_survival", {
 - **Alpha:** Observed, Shannon, Simpson, Pielou (Chao1/ACE only when singletons exist), on rarefied counts or with depth as a covariate. Group tests with BH across metrics; `lmer` when `subject` has repeats, otherwise tests are labelled descriptive or covariate-adjusted.
 - **Beta:** Bray–Curtis, Jaccard, Aitchison CLR (`cmultRepl(..., z.delete = FALSE)` after a prevalence pre-filter, skipped when that table has no zeros), UniFrac when a tree is present. PCoA/NMDS; `adonis2(..., by = "margin")` with covariates and strata; `betadisper` + `permutest` on every distance. Batch correction is a sensitivity analysis.
 - **Composition:** `tidyplots` stacked bars with fixed taxon colours (top taxa + Other in grey); `microViz` PCoA uses Bray–Curtis (`dist_calc("bray")`); `ComplexHeatmap`; `microbiome::core_members` joined to taxonomy.
-- **DA consensus:** Two contrast groups, shared reference level. DESeq2 (`fitType = "local"`), ANCOM-BC2 (group `q_`/`diff_` columns, BH), MaAsLin2 (group term only, explicit reference), ALDEx2 (`mc.samples = 128`), corncob. `dar` 1.2.0 recipe/`prep`/`bake`/`cool` is reported separately and excluded from `n_methods`.
-- **Optional:** SpiecEasi (or permutation-BH Spearman) networks; `MicroSSNet` ssPCC (n ≥ 20); SIAMCAT + ranger + tidymodels (n ≥ 40, repeated stratified / grouped CV); PICRUSt2/`ggpicrust2`/`clusterProfiler`; Cox/KM with `cox.zph` and an events-per-variable check.
+- **DA consensus:** Two contrast groups, shared reference level. DESeq2 (`sfType = "poscounts"`, `fitType = "local"`, then `"mean"` if local dispersion fitting fails; a remaining error is recorded as a failed row, not dropped). ANCOM-BC2 (group `q_`/`diff_` columns, BH), MaAsLin2 (group term only, explicit reference), ALDEx2 (`mc.samples = 128`; integer counts only), corncob (integer counts only). On relative-abundance input, DESeq2 and dar run on reconstructed pseudo-counts `round(relab / sample_total * depth)`: `params$depth_col` when set, else a MetaPhlAn read-stats table if present, else every sample scaled to `params$pseudo_depth` (default 1e6). Original relative abundances are kept for every other section. `dar` 1.2.0 recipe/`prep`/`bake`/`cool` uses the same count matrix as DESeq2 and is reported separately, excluded from `n_methods`.
+- **Optional:** SpiecEasi (or permutation-BH Spearman) networks; `MicroSSNet` ssPCC (n ≥ 20; control = a group level with ≥ 10 samples because pinned `ace2b059` `sspcc_cal(control="all")` reads undefined `total_num`); SIAMCAT + ranger + tidymodels (n ≥ 40, repeated stratified / grouped CV); PICRUSt2/`ggpicrust2`/`clusterProfiler`; Cox/KM with `cox.zph` and an events-per-variable check.
 - **Colour / plotting:** Okabe–Ito categorical colours with a named map (`ttf_colors`) so each group keeps the same colour in alpha, ordination, composition, DA, ML and KM. Viridis/cividis sequential; scico `vik` diverging. Standard plots use `tidyplots`; networks, heatmaps and Kaplan–Meier stay on ggraph / ComplexHeatmap / survminer.
 
 ## Limitations
@@ -2099,7 +2334,8 @@ ttf_try_section("10_optional_clinical_survival", {
 - Mixed models need a true subject identifier; naive group tests ignore pairing.
 - PICRUSt2 infers function from marker genes; shotgun profiles are preferred.
 - ML on small *n* overfits; the offering is gated at n ≥ 40 and is still hypothesis-generating.
-- Count-based DA and rarefaction are skipped when the input is not integer counts.
+- Rarefaction and iNEXT are skipped when the input is not integer counts. ALDEx2 and corncob stay skipped on relative-abundance tables (they model true counts; reconstructed pseudo-counts are not used for those two).
+- When DESeq2/dar run on relative abundances scaled to a fixed `params$pseudo_depth`, true sequencing depth is ignored and p-values are approximate. Per-sample depth from `params$depth_col` or MetaPhlAn read stats is preferred. The DA status table `count_matrix` column records which source was used.
 
 ```{r 11_limitations_methods_session}
 # SECTION_ID: 11_limitations_methods_session
@@ -2111,6 +2347,18 @@ ttf_try_section("10_optional_clinical_survival", {
 if (exists("section_status") && is.data.frame(section_status) && nrow(section_status)) {
   ttf_write_tbl(section_status, "section_status")
   knitr::kable(section_status, caption = "Sections run / skipped / failed")
+}
+if (exists("da_count_source") && !is.na(da_count_source) && nzchar(da_count_source)) {
+  cat(
+    "DA count matrix for DESeq2/dar: ", da_count_source,
+    if (exists("da_count_detail") && !is.na(da_count_detail) && nzchar(da_count_detail)) {
+      paste0(" (", da_count_detail, ")")
+    } else {
+      ""
+    },
+    "\n",
+    sep = ""
+  )
 }
 manifest_path <- "/opt/ttf/manifest.json"
 if (file.exists(manifest_path)) {
