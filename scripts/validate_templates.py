@@ -294,6 +294,23 @@ def check_domain(domain: str, spec: dict, errors: Errors) -> None:
     if "## Input & Output Contract" not in text:
         errors.add(f"{rel}: missing markdown '## Input & Output Contract' section")
 
+    if domain == "microbiome":
+        begin = "# --- TTF_STYLE_HELPER_BEGIN ---"
+        end = "# --- TTF_STYLE_HELPER_END ---"
+        if begin not in text or end not in text:
+            errors.add(f"{rel}: missing TTF_STYLE_HELPER_BEGIN/END color helper block")
+        else:
+            block = text.split(begin, 1)[1].split(end, 1)[0]
+            for needle in (
+                "TTF_OKABE_ITO",
+                "ttf_color_map",
+                "ttf_extend_colors",
+                "ttf_apply_discrete_colors",
+                "ttf_taxon_colors",
+            ):
+                if needle not in block:
+                    errors.add(f"{rel}: style helper missing {needle}")
+
     chunks = extract_chunks(body)
     labels = [c["label"] for c in chunks]
     if any(not lab for lab in labels):

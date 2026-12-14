@@ -67,8 +67,14 @@ jobs:
       - name: Validate report templates
         run: python3 scripts/validate_templates.py
 
+      - name: Parse microbiome Rmd
+        run: python3 -c "from pathlib import Path; import sys; sys.path.insert(0,'scripts'); import validate_templates as v; p=Path('templates/microbiome/report.Rmd'); t=p.read_text(); f,b=v.split_frontmatter(t); c=v.extract_chunks(b); assert f and c and c[0]['label']=='00_setup_params', (bool(f), [x['label'] for x in c]); print('parsed', p, 'chunks', len(c))"
+
       - name: Shell syntax
-        run: bash -n scripts/validate.sh
+        run: bash -n scripts/validate.sh && bash -n scripts/smoke_microbiome_template.sh
+
+      - name: Microbiome template render smoke
+        run: bash scripts/smoke_microbiome_template.sh
 
   prepare:
     name: prepare

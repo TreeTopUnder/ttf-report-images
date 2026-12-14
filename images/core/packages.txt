@@ -45,6 +45,7 @@ PRROC
 
 # Plots & tables
 ggplot2
+tidyplots
 patchwork
 cowplot
 ggpubr

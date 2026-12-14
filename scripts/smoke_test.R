@@ -102,7 +102,7 @@ read_manifest <- function(path) {
 
 KEY_LOAD <- list(
   `r-report-core` = c(
-    "tidyverse", "ggplot2", "knitr", "rmarkdown", "quarto",
+    "tidyverse", "ggplot2", "tidyplots", "knitr", "rmarkdown", "quarto",
     "lme4", "glmnet", "gt", "ComplexHeatmap", "targets",
     "workflowr", "git2r"
   ),

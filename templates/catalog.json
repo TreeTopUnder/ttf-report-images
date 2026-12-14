@@ -72,6 +72,10 @@
           "type": "string",
           "default": "event"
         },
+        "group_colors": {
+          "type": "string",
+          "default": ""
+        },
         "results_dir": {
           "type": "string",
           "default": "results"
@@ -114,7 +118,10 @@
             "janitor",
             "gtsummary",
             "fs",
-            "ggplot2"
+            "ggplot2",
+            "tidyplots",
+            "viridis",
+            "scico"
           ],
           "depends_on": [],
           "safe_to_remove": false,
@@ -123,7 +130,11 @@
           ],
           "outputs": [
             "results/{tables,figures,rds}/",
-            "ttf_* helpers"
+            "ttf_* helpers",
+            "contrast_levels",
+            "analysis_date",
+            "ttf_colors",
+            "section_status"
           ]
         },
         {
@@ -155,8 +166,13 @@
           "outputs": [
             "ps",
             "meta",
+            "is_count_data",
             "results/rds/phyloseq_qc.rds",
-            "results/tables/library_sizes.tsv"
+            "results/tables/library_sizes.tsv",
+            "results/tables/decontam_scores.tsv",
+            "results/figures/library_sizes.*",
+            "results/figures/rarefaction.*",
+            "results/figures/rarefaction_inext.*"
           ]
         },
         {
@@ -198,7 +214,8 @@
             "ggpubr",
             "lme4",
             "lmerTest",
-            "broom.mixed"
+            "broom.mixed",
+            "broom"
           ],
           "depends_on": [
             "00_setup_params",
@@ -212,7 +229,11 @@
           ],
           "outputs": [
             "results/tables/alpha_diversity.tsv",
-            "results/figures/alpha_diversity.*"
+            "results/tables/alpha_diversity_tests.tsv",
+            "results/tables/alpha_shannon_lmer.tsv",
+            "results/figures/alpha_diversity.*",
+            "results/rds/alpha_diversity.rds",
+            "alpha"
           ]
         },
         {
@@ -231,7 +252,8 @@
             "compositions",
             "GUniFrac",
             "MMUPHin",
-            "sva"
+            "sva",
+            "permute"
           ],
           "depends_on": [
             "00_setup_params",
@@ -246,8 +268,12 @@
           ],
           "outputs": [
             "results/tables/permanova.tsv",
+            "results/tables/betadisper.tsv",
+            "results/tables/permanova_batch_adjusted.tsv",
             "results/figures/pcoa_bray.*",
-            "results/rds/beta_distances.rds"
+            "results/figures/nmds_bray.*",
+            "results/rds/beta_distances.rds",
+            "results/rds/mmuphin_adjusted.rds"
           ]
         },
         {
@@ -276,7 +302,10 @@
           ],
           "outputs": [
             "results/tables/core_taxa.tsv",
-            "results/figures/composition_bars.*"
+            "results/figures/composition_bars.*",
+            "results/figures/microviz_pcoa.*",
+            "results/figures/composition_heatmap.*",
+            "results/rds/ps_rank.rds"
           ]
         },
         {
@@ -309,7 +338,11 @@
           ],
           "outputs": [
             "results/tables/da_*.tsv",
-            "results/tables/da_consensus_overlap.tsv"
+            "results/tables/da_consensus_overlap.tsv",
+            "results/tables/da_method_status.tsv",
+            "results/figures/da_deseq2_volcano.*",
+            "results/rds/da_consensus.rds",
+            "results/maaslin2/"
           ]
         },
         {
@@ -324,7 +357,8 @@
           "packages": [
             "igraph",
             "tidygraph",
-            "ggraph"
+            "ggraph",
+            "SpiecEasi"
           ],
           "depends_on": [
             "00_setup_params",
@@ -337,7 +371,8 @@
           ],
           "outputs": [
             "results/tables/network_edges.tsv",
-            "results/figures/cooccurrence_network.*"
+            "results/figures/cooccurrence_network.*",
+            "results/rds/taxon_graph.rds"
           ]
         },
         {
@@ -366,7 +401,8 @@
           ],
           "outputs": [
             "results/tables/ssn_node_weights.tsv",
-            "results/rds/ssn_sow.rds"
+            "results/rds/ssn_sow.rds",
+            "results/microssnet/"
           ]
         },
         {
@@ -399,7 +435,10 @@
           ],
           "outputs": [
             "results/tables/ml_siamcat_assoc.tsv",
-            "results/figures/ml_roc.*"
+            "results/tables/ml_ranger_importance.tsv",
+            "results/tables/ml_cv_metrics.tsv",
+            "results/figures/ml_roc.*",
+            "results/rds/ranger_fit.rds"
           ]
         },
         {
@@ -428,6 +467,7 @@
           ],
           "outputs": [
             "results/tables/pathway_daa.tsv",
+            "results/tables/enrichkegg.tsv",
             "results/figures/pathway_errorbar.*"
           ]
         },
@@ -452,10 +492,13 @@
           "safe_to_remove": true,
           "inputs": [
             "meta time_col event_col",
+            "optional results/rds/alpha_diversity.rds",
             "params$run_survival"
           ],
           "outputs": [
             "results/tables/coxph_group.tsv",
+            "results/tables/coxph_shannon.tsv",
+            "results/tables/coxph_zph.tsv",
             "results/figures/km_group.*"
           ]
         },
@@ -479,7 +522,8 @@
             "/opt/ttf/manifest.json"
           ],
           "outputs": [
-            "sessionInfo in HTML"
+            "sessionInfo in HTML",
+            "results/tables/section_status.tsv"
           ]
         }
       ]
