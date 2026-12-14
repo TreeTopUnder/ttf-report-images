@@ -80,6 +80,7 @@ REQUIRED_PARAMS = (
     "covariates",
     "alpha",
 )
+MICROBIOME_REQUIRED_PARAMS = ("show_code",)
 PARAM_LINE = re.compile(r"^  ([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$")
 LIB_RE = re.compile(r"""\b(?:library|require)\s*\(\s*['"]?([A-Za-z][A-Za-z0-9.]*)""")
 NS_RE = re.compile(r"""\brequireNamespace\s*\(\s*['"]([A-Za-z][A-Za-z0-9.]*)['"]""")
@@ -271,7 +272,8 @@ def check_domain(domain: str, spec: dict, errors: Errors) -> None:
         if needle not in front:
             errors.add(f"{rel}: YAML missing {needle!r}")
     params = parse_param_names(front)
-    for key in REQUIRED_PARAMS:
+    required = REQUIRED_PARAMS + (MICROBIOME_REQUIRED_PARAMS if domain == "microbiome" else ())
+    for key in required:
         if key not in params:
             errors.add(f"{rel}: missing params.{key}")
     catalog_params = spec.get("params") or {}

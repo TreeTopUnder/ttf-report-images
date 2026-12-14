@@ -107,6 +107,10 @@
           "type": "boolean",
           "default": true,
           "toggles": "10_optional_clinical_survival"
+        },
+        "show_code": {
+          "type": "boolean",
+          "default": false
         }
       },
       "sections": [
